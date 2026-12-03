@@ -421,8 +421,17 @@ the repo: a file in a hidden directory or in the root `dist`, `build` or `env` (
 reason, as is a path that leaves the repo by `..` and walks back in (`../repo/a.mjs` from the root of `repo`, found on the file
 system, a link back in included), for either language. An entry of the repo whose name starts with two dots (`./..x/a.mjs`,
 `./..lib.mjs`) does not leave it and is read like any other relative path: the file at the root is an edge, one in a skipped
-directory is unresolved. A path that leaves for good, a JSON, CSS or image file, and a file of a package in `node_modules` are
-packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages). A
+directory is unresolved. A path that leaves for good, a JSON file, and a file of a package in `node_modules` are
+packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages).
+A written file of any other extension is a file of the repo that some tool runs: Node's require has a loader for `.js`, `.json` and
+`.node` only and runs every other extension as JavaScript (it ran `exports.marker = 1` in a `.txt`, `.svg`, `.png`, `.css`, `.html`,
+`.md`, `.graphql`, `.wasm`, `.json5` and `.JSON`, which it does not read as JSON, and loads a `.node` as a native addon), while esbuild
+loads `.css` and `.txt` as data and refuses `.svg`, `.png` and the rest, Vite makes an asset of images, text and CSS and reads
+`.graphql`, `.node` or `.json5` as JavaScript, and tsc resolves none. So `./data.txt`, `./logo.svg`, `./logo.png`, `./style.css` and
+`./data.JSON` are unresolved with a reason that names the file, for either language and for a bare name that `baseUrl` or `paths`
+reach; only `.json` is data to every tool. The cost is for the image or stylesheet import of a bundled app: a call through
+`import logo from './logo.svg'` was outside the repo and is unresolved now (a file under `node_modules`, and a bare package name, are
+packages as before). A
 relative import of a `.vue`, `.svelte` or `.astro` file, which ripple does not read, is unresolved (an alias that names one, or a
 file the walk skips, is too), and a path with no extension, or a directory's `/index`, that a resolver gives one (`.js`, `.d.ts`,
 `.vue`) to such a file names that file and is never "missing"; only a path that names nothing is. A relative specifier with a `?`,
@@ -457,8 +466,17 @@ extensionless import is unresolved when the
 tools name different code files: Vite and Rollup try `.mjs .js .mts .ts .jsx .tsx .json`, esbuild `.tsx .ts .jsx .js .css .json`, and Node's
 require (for a JavaScript importer, in the file and in the directory's index alike) `.js .json .node`, so `lib.jsx` beside `lib.js` (esbuild
 takes `lib.jsx`), `lib.ts` beside `lib.tsx` (esbuild takes `lib.tsx`) and `index.jsx` beside `index.json` (Node's require takes the JSON) name
-no one file. Not modelled: esbuild's refusal to add `.mjs`, `.mts`, `.cjs` and `.cts` (`lib.mjs` alone), and Node's require loading any
-other extension (`./data.txt`) as JavaScript, which keeps a written file of an extension no tool reads as code a package. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
+no one file. esbuild adds none of `.mjs`, `.mts`, `.cjs` and `.cts` to an extensionless path (`./lib` beside only `lib.mjs` fails to resolve),
+tsc and Node's require add none, Vite adds `.mjs` and `.mts` (after the path as written and before the directory) and, in `vite build`
+only, `.cjs` as the last thing it tries, and nothing adds `.cts`. So `./lib` beside only `lib.cjs` is unresolved (it was
+`missing`), beside only `lib.cts` it is still `missing`, and beside `lib.js` or a directory's index it keeps the edge. A `.mjs`
+or `.mts` beside the `.ts` a TypeScript importer names is a rival to it (Vite takes the module file, tsc and esbuild the `.ts`),
+where a `.js` beside a `.ts` is still read as the build output of it. An earlier `paths` target written as a JSON file
+(`"@/x": ["a/x.json", "b/x.js"]`) is the data file esbuild and tsc both load, so the import is a package (it was unresolved),
+unless an earlier target holds anything else, or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to
+the later target) or a link to code, which stay unresolved. Not modelled: a trailing slash on a relative path (`./lib/`), which
+Vite loads as the file `lib.js`, `lib.mjs` or `lib.json` where the compiler and esbuild take the directory, so `./lib/` beside only
+`lib.mjs` is `missing` and beside `lib.js` and `lib/index.js` is an edge to the index. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
 `require.main.exports.f()`, `new exports.C()`, `<exports.C />`, `process.mainModule.exports.f()`, `require.resolve(...)`)
 reaches the modules' own objects (this file's exports, the loader, the entry module), which ripple does not follow, so in a
 JavaScript or TypeScript file it is unresolved and never counted as outside the repo. Only a declaration of the name that gives

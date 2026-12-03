@@ -25,7 +25,8 @@ which may import a file of the repo by its `file:` URL) and a string with a back
 the part before it is mapped (a bundler keeps the query apart and loads the repo's file); and a bare alias with a trailing slash (the
 compiler takes the directory's index, a bundler the file of the same name, `lib.json` included) when a file of that name is there.
 A relative path and an alias classify what they find on disk by one rule (`_unread`): a file that holds code ripple does not read is
-unresolved, a JSON, CSS or image file or a package's file is a package, nothing is missing (or, for an alias, the next rule).
+unresolved, as is a file of any extension but `.json` (Node's require runs it as JavaScript), a JSON file or a package's file is a package,
+nothing is missing (or, for an alias, the next rule).
 
 The answers above read the file system beyond the files the walk finds (a path under a skipped directory, a component, a directory, a
 link, whether a path leaves the repo and comes back). The cache fingerprint does not watch those, so every such question a ModuleMap
@@ -94,7 +95,8 @@ DECLARATIONS = (".d.ts", ".d.mts", ".d.cts")
 # the one file Node's require adds: where they name another file than the compiler does, which one runs is not known.
 BUNDLER_ORDER = (".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx")
 NODE_ORDER = (".js",)
-# esbuild's resolveExtensions (its default): no .mjs, .mts, .cjs or .cts, and .css before .json
+# esbuild's resolveExtensions (its default): no .mjs, .mts, .cjs or .cts (`./lib` beside only lib.mjs fails to resolve, run on 0.28.0), and .css
+# before .json. Vite adds .mjs and .mts (BUNDLER_ORDER) and, in `vite build` only, .cjs as the last thing it tries (see `_unread`); nothing adds .cts.
 ESBUILD_ORDER = (".tsx", ".ts", ".jsx", ".js", ".css", ".json")
 ADDED = "extension"  # the second item of an `_unread` answer that names a file only by the extension a resolver adds (`.json`)
 # The extensions of a same-named file that keep a file out of a wildcard include (the compiler's extension priority:
@@ -112,7 +114,7 @@ IMPLICIT_EXCLUDES = ("node_modules", "bower_components", "jspm_packages")
 COMPONENTS = (".vue", ".svelte", ".astro")
 CODE = SOURCE_EXTENSIONS + COMPONENTS
 # What a resolver adds to a path with no extension (the compiler: .ts .tsx .d.ts .js .jsx; Node's require: .js .json .node; Vite, Rollup and
-# esbuild: .mjs .js .mts .ts .jsx .tsx .json; a Vue or Svelte setup: the component's own), never .cjs or .cts. The one list: a file of
+# esbuild: .mjs .js .mts .ts .jsx .tsx .json; a Vue or Svelte setup: the component's own), never .cts, and .cjs only as Vite's last resort. The one list: a file of
 # one of them beside a directory is its twin (see `_file_of`), and one that holds code ripple does not read is what the import names.
 PROBED = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts", ".json", ".node", *COMPONENTS, *DECLARATIONS)
 # The modules Node 24 loads by a bare name (`require("module").builtinModules`): Node takes one of these before any package or any
@@ -687,10 +689,12 @@ def _candidates(base: str, js: bool, directory: bool = False) -> list[str]:
 
 
 def _runs_as_code(rel: str) -> bool:
-    """Whether a file of this name is code to the tools whatever it holds: one of the languages' extensions (or a component's), or
-    none at all (Node's require, esbuild and Vite load a file with no extension as JavaScript). `rel` is the path a link leads to when
+    """Whether a file of this name may be run as code by a tool whatever it holds: every extension but `.json`. Node's require has a
+    loader for `.js`, `.json` and `.node` and runs a file of any other extension, or of none, as JavaScript (it ran `exports.marker = 1`
+    in a `.txt`, a `.svg`, a `.png` and a `.css`), so no extension but `.json` is known to be data, whatever esbuild (`.css`, `.txt`) or
+    Vite (assets) make of it. The match is exact: Node, esbuild and Vite each read `.JSON` as no JSON. `rel` is the path a link leads to when
     it is one: the tools load a link by its real path."""
-    return rel.endswith(CODE) or not posixpath.splitext(posixpath.basename(rel))[1]
+    return posixpath.splitext(posixpath.basename(rel))[1] != ".json"
 
 
 def file_state(root: Path, rel: str) -> list:
@@ -911,7 +915,15 @@ class ModuleMap:
                         f"`{specifier}` is written with a trailing slash, which names the directory (the compiler takes its index file), "
                         f"and {twin} is the file a bundler takes for it: which one it names is not known"
                     )
-            found, why = self._pick(places, importer, specifier)
+            # a target written as a JSON file (`a/x.json`) that is the first to hold a file for the path: esbuild and tsc both load it (the
+            # latter with resolveJsonModule off too), whatever a later target or a `.js` beside it holds, and it holds no code, so the import
+            # is the package `./data.json` is. A Node builtin is the builtin to Node whatever a config maps it to.
+            builtin = specifier in NODE_BUILTINS or specifier.startswith("node:")
+            data = None if directory or builtin else self._leading_data(places)
+            if data is not None:
+                places, found, why = places[: data + 1], None, ""
+            else:
+                found, why = self._pick(places, importer, specifier)
             if why:
                 return "unresolved", why
             if found:
@@ -942,17 +954,18 @@ class ModuleMap:
         """What the file system holds at the places of an import that no index reads, for a relative path and an alias alike.
 
         ("unresolved", why) when a place, or a place with an extension a resolver adds (or `/index`), is a file of the repo that
-        holds code ripple does not read (a declaration file, a component, source the walk skips); ("file", "") when something is
-        written there that holds none (data, a package's file, a link out of the repo); ("file", ADDED) when the only such file is the
-        place with `.json` added (`./data` beside data.json: Node's require, Vite and esbuild load it); None when nothing is. Only the
-        first kind is a file the import may name: JSON, CSS and a package's file are outside the repo's code, as `./data.json` always was."""
+        holds code ripple does not read (a declaration file, a component, source the walk skips) or that a tool may run as code (any
+        extension but `.json`: see `_runs_as_code`); ("file", "") when something is written there that holds none (a `.json` file, a
+        package's file, a link out of the repo); ("file", ADDED) when the only such file is the place with `.json` added (`./data` beside
+        data.json: Node's require, Vite and esbuild load it); None when nothing is. Only the first kind is a file the import may name:
+        JSON and a package's file are outside the repo's code, as `./data.json` always was."""
         found = None
         for place in places:
             if above_root(place):
                 continue
             if self._exists(place):
                 if place.endswith(DECLARATIONS) or self._repo_source(place):
-                    return "unresolved", self._unread_reason(specifier, place)
+                    return "unresolved", self._unread_reason(specifier, place, written=True)
                 found = ""
                 continue
             hit = self._on_disk(place, directory, self._holds_code)
@@ -968,10 +981,40 @@ class ModuleMap:
             other = self._twin(place, ".node") or self._twin(place, ".css")
             if other is not None:
                 return "unresolved", self._unread_reason(specifier, other)
+        if found is None and not directory:
+            # `vite build` adds `.cjs` as the last thing it tries (its commonjs plugin: `./lib` beside only lib.cjs loaded it), where esbuild,
+            # tsc and Node's require resolve nothing: a path that one tool loads is no missing path. (A trailing slash is not read here: Vite
+            # loads `./lib/` as the file lib.js too, which no rule of this resolver says yet.)
+            for place in places:
+                cjs = self._twin(place, ".cjs")
+                if cjs is not None and self._repo_source(cjs):
+                    return "unresolved", self._unread_reason(specifier, cjs)
         return None if found is None else ("file", found)
 
+    def _leading_data(self, places: list[str]) -> int | None:
+        """The index of the first place that holds a file for the path when that file is a JSON file written as the place (`a/x.json`, or a link
+        to a `.json` file), else None: an earlier place that holds anything else (code the walk reads, a file `_earlier_file` finds, a directory)
+        decides first, and the compiler's own order then applies (`_pick`)."""
+        for i, place in enumerate(places):
+            if self._is_json(place):
+                return i
+            if self._first([place], False, False) or self._first([place], True, False) or self._earlier_file(place) or self._directory(place):
+                return None
+        return None
+
+    def _is_json(self, place: str) -> bool:
+        """Whether the place is a file really inside the repo, written with the extension `.json`, that is JSON itself or a link to a JSON file."""
+        if above_root(place) or not place.endswith(".json"):
+            return False
+        state = self._probe(place)
+        if not state or state[0] != "f" or not self._within(state):
+            return False
+        return (place if len(state) < 2 else state[1]).endswith(".json")
+
     def _holds_code(self, rel: str) -> bool:
-        return rel.endswith(DECLARATIONS) or self._repo_source(rel)
+        """Whether a file a resolver finds by adding an extension (or `/index`) holds code ripple does not read. A `.node` addon is left to its
+        own rule in `_unread` (Node's require takes `.json` before it, and no bundler adds it), though Node loads it as code."""
+        return rel.endswith(DECLARATIONS) or (not rel.endswith(".node") and self._repo_source(rel))
 
     def _earlier_file(self, place: str) -> str | None:
         """The first file a bundler may take at a `paths` target before the one that holds the file found: anything `_on_disk` finds for the place
@@ -1024,11 +1067,12 @@ class ModuleMap:
         files, indexes = self._spellings(base, directory)
         return next((name for name in [*files, *indexes] if not above_root(name) and self._is_file(name) and keep(name)), None)
 
-    def _unread_reason(self, specifier: str, path: str) -> str:
+    def _unread_reason(self, specifier: str, path: str, written: bool = False) -> str:
         """Why an import that names the file `path` of the repo, which ripple does not read as a module, is left unresolved. Every reason
         names only tools that load the file for this specifier: a relative path is read by all of them, a bare name only through the config
         (esbuild and the compiler read baseUrl and paths, Vite needs a plugin, Node's require reaches the file only through NODE_PATH, which
-        it searches after node_modules), and a Node builtin is what Node loads whatever the repo holds."""
+        it searches after node_modules), and a Node builtin is what Node loads whatever the repo holds. `written` is a file the specifier
+        names as written, where no extension was added: Node's require adds none to `x.css` or `x.node`, it loads the file by its extension."""
         bare = not specifier.startswith(".")
         if bare and (specifier in NODE_BUILTINS or specifier.startswith("node:")):
             return (
@@ -1037,13 +1081,21 @@ class ModuleMap:
             )
         if path.endswith(DECLARATIONS):
             return f"`{specifier}` names {path}, a declaration file: it holds types and no code, so what a name from it runs is not known"
+        if path.endswith(".cjs") and not written:
+            who = "Vite (through a plugin that reads the config)" if bare else "Vite's build"
+            return (
+                f"`{specifier}` names {path} once `.cjs` is added, which {who} does as the last thing it tries (its commonjs plugin) and esbuild, "
+                "the compiler and Node's require do not, so which file it names is not known"
+            )
         if self._has(path):
             reader = "a bundler that reads the config does" if bare else "Vite and Rollup do"
             return f"`{specifier}` names {path} once an extension is added, which {reader} and Node's require does not, so which file it names is not known"
         state = self._probe(path)
         if len(state) > 1 and state[1] and state[1] != path and self._repo_source(path):
             loader = "a tool that reaches the link (a bundler or the compiler through the config)" if bare else "Node's require and the bundlers"
-            return f"`{specifier}` names {path}, a link to {state[1]}, which holds code that {loader} loads by its real path, so what it does is not known"
+            return f"`{specifier}` names {path}, a link to {state[1]}, which {loader} loads by its real path and may run as code, so what it does is not known"
+        if written and posixpath.splitext(posixpath.basename(path))[1] and not path.endswith(CODE) and self._repo_source(path):
+            return self._written_reason(specifier, path, bare)
         if path.endswith(".node"):
             if bare:
                 return (
@@ -1070,6 +1122,18 @@ class ModuleMap:
                 "or one the walk skips), so what it does is not known"
             )
         return f"`{specifier}` names {path}, a file that ripple does not read, so what it does is not known"
+
+    def _written_reason(self, specifier: str, path: str, bare: bool) -> str:
+        """Why a written file of an extension that is not `.json` (`./data.txt`, `./logo.svg`, `./style.css`, `./x.node`) is left unresolved:
+        Node's require has a loader for `.js`, `.json` and `.node` only and runs any other extension as JavaScript, where esbuild loads
+        `.css` and `.txt` as data and refuses most others, Vite makes an asset of images, text and CSS, and tsc resolves none of them."""
+        ext = posixpath.splitext(posixpath.basename(path))[1]
+        who = "Node's require (it reaches the file only through NODE_PATH, which it searches after node_modules)" if bare else "Node's require"
+        what = "loads it as a native addon" if ext == ".node" else "runs it as JavaScript, as it does any extension it has no loader for"
+        return (
+            f"`{specifier}` names {path}, a file of the repo with the extension `{ext}`: {who} {what}, and a bundler may load it as data "
+            "(esbuild's `.css` and `.txt` loaders, Vite's assets) or refuse it, so what a call through it runs is not known"
+        )
 
     def _reached(self, found: str, specifier: str, importer: str) -> tuple[str, str]:
         """The answer for a specifier that reached the file `found` (see `_pick`): its module, or, for a file of the other
@@ -1337,7 +1401,8 @@ class ModuleMap:
         extensions after the path as written and before the directory of the name, and then in the directory's index: a lib.json beside
         lib/index.js is the file they name (the compiler adds no extension for JSON), and so is an index.json beside index.jsx for
         Node's require. A file at the path as written, with no extension, comes first for Node's require, esbuild and Vite (they load it as
-        JavaScript), where the compiler adds an extension."""
+        JavaScript), where the compiler adds an extension. For a TypeScript importer a `.js` or `.jsx` beside the source is its build output and
+        no rival, and a `.mjs` is one (Vite takes it before the `.ts`; tsc makes it only of a `.mts`)."""
         written = None if directory or base == "." else self._twin(base, "")
         if written is not None and written != file:
             return (
@@ -1354,8 +1419,9 @@ class ModuleMap:
         for who, order in tried.items():
             pick = None if directory or base == "." else next((base + ext for ext in order if self._named(base + ext)), None)
             pick = pick or next((f"{pre}index{ext}" for ext in order if self._named(f"{pre}index{ext}")), None)
-            # for a TypeScript importer a .js file of the same name is what the build makes of the source, not a rival to it
-            if pick is not None and pick != file and (js or not pick.endswith(JS_SUFFIXES)):
+            # for a TypeScript importer a .js or .jsx file of the same name is what the build makes of the source, not a rival to it; a .mjs
+            # or .cjs is not (tsc makes those of a .mts or .cts), so Vite's .mjs beside a .ts is a file the compiler does not take
+            if pick is not None and pick != file and (js or not pick.endswith((".js", ".jsx"))):
                 if not specifier.startswith("."):
                     # a bare name reaches the repo through the config: esbuild and the compiler read baseUrl and paths, Vite does with a
                     # plugin, and Node's require only through NODE_PATH
@@ -1391,9 +1457,10 @@ class ModuleMap:
 
     def _repo_source(self, base: str) -> bool:
         """Whether a repo-relative path that exists, and that no index reads, is a source file of this repo: one of the languages'
-        extensions (or a component's), really inside the repo (a link into it from node_modules counts), and not in a directory of a
-        package. What the walk skips (a hidden directory, the root dist, build or env) is not outside the repo for being skipped. A file
-        that is not source (JSON, CSS, an image) holds no code to follow, and a package's file is outside it as it was."""
+        extensions (or a component's) or any extension but `.json`, really inside the repo (a link into it from node_modules counts), and not in a directory of a
+        package. What the walk skips (a hidden directory, the root dist, build or env) is not outside the repo for being skipped. A JSON file
+        holds no code to follow, and a package's file is outside the repo as it was; a file of any other extension (a stylesheet, an image,
+        text) is source here, for Node's require runs it as JavaScript (see `_runs_as_code`)."""
         state = self._probe(base)
         if not state or state[0] != "f" or not self._within(state):
             return False

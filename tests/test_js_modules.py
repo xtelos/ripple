@@ -46,7 +46,10 @@ def test_mjs_and_cjs_are_never_guessed_for_an_import_with_no_extension(make_repo
     modules, _ = mapper(make_repo, ["main.js", "esm/a.mjs", "esm/b.cjs"])
     # never an edge: Node's require and the compiler add no .mjs or .cjs, Vite and Rollup add .mjs, so the file named is not known
     assert modules.resolve("./esm/a", "main.js")[0] == "unresolved"
-    assert modules.resolve("./esm/b", "main.js") == ("missing", "./esm/b")  # .cjs is added by none of them
+    # `vite build` adds .cjs as the last thing it tries (its commonjs plugin: it loaded esm/b.cjs for `./esm/b`) and esbuild, tsc and Node's
+    # require add none, so the path is one tool's file and no missing one (see test_js_resolver_exts.py)
+    kind, why = modules.resolve("./esm/b", "main.js")
+    assert kind == "unresolved" and "esm/b.cjs" in why, (kind, why)
 
 
 def test_js_is_tried_before_jsx_when_a_name_has_both(make_repo):
@@ -121,11 +124,14 @@ def test_a_declaration_file_is_not_a_file_of_the_other_language(make_repo):
     assert kind == "unresolved" and "a declaration file" in why
 
 
-def test_a_json_or_css_file_is_still_a_package_for_either_language(make_repo):
+def test_a_json_file_is_still_a_package_and_a_css_file_is_not_for_either_language(make_repo):
+    """Node's require loads `.json` as data and runs any other extension (`.css` too) as JavaScript, so only JSON is proven data
+    (see test_js_resolver_exts.py)."""
     for profile, here in ((JAVASCRIPT, "src/main.js"), (TYPESCRIPT, "src/main.ts")):
         modules, _ = mapper(make_repo, [here, "src/data.json", "src/styles.css"], profile)
         assert modules.resolve("./data.json", here) == ("package", "./data.json")
-        assert modules.resolve("./styles.css", here) == ("package", "./styles.css")
+        kind, why = modules.resolve("./styles.css", here)
+        assert kind == "unresolved" and "src/styles.css" in why, (kind, why)
 
 
 def test_a_paths_alias_or_a_base_url_that_reaches_a_javascript_file_is_unresolved_from_typescript(make_repo):
@@ -239,7 +245,7 @@ def test_an_import_of_a_declaration_file_by_name_is_unresolved_and_never_a_packa
     modules, _ = mapper(make_repo, ["src/main.ts", "src/types.d.ts", "src/styles.css"], TYPESCRIPT)
     kind, why = modules.resolve("./types.d.ts", "src/main.ts")
     assert kind == "unresolved" and "a declaration file" in why
-    assert modules.resolve("./styles.css", "src/main.ts") == ("package", "./styles.css")
+    assert modules.resolve("./styles.css", "src/main.ts")[0] == "unresolved"  # Node's require runs a `.css` as JavaScript
 
 
 def test_a_nested_tsconfig_without_allowjs_hands_a_javascript_file_to_the_config_above(make_repo):
@@ -361,7 +367,8 @@ def test_a_directory_of_the_repo_is_unresolved_never_a_package_or_missing(make_r
     assert modules.resolve("./idx", "main.js")[0] == "unresolved"  # an index.js, and a package.json that may name another file
     assert modules.resolve("./idx/index.js", "main.js") == ("repo", "idx")  # named in full it is a file
     assert modules.resolve("./ok", "main.js") == ("repo", "ok")  # a directory with an index file and no package.json
-    assert modules.resolve("./assets/logo.svg", "main.js") == ("package", "./assets/logo.svg")  # a file that is not source
+    kind, why = modules.resolve("./assets/logo.svg", "main.js")  # Node's require runs a `.svg` as JavaScript: not known to be data
+    assert kind == "unresolved" and "assets/logo.svg" in why, (kind, why)
     assert modules.resolve("./nothing", "main.js") == ("missing", "./nothing")
 
 
