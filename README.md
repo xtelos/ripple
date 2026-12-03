@@ -1658,11 +1658,11 @@ test that does not compile, skipped and ignored tests, data-driven tests (TestNG
   `JAVA_RUNS_GRADLE`, the Java Compatibility table of the Gradle manual (read 2026-12-02), and "too new" is said only for a Java version
   that table lists from a newer Gradle; a version it does not list is stated as what Gradle printed. No other failure gets the sentence.
 
-`tests/test_check_gradle_frameworks.py` holds the tests: 105 captures of the real runs under `tests/fixtures/gradle_frameworks`
-(`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 36 live tests that
+`tests/test_check_gradle_frameworks.py` holds the tests: 106 captures of the real runs under `tests/fixtures/gradle_frameworks`
+(`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 37 live tests that
 run the captured projects on real Gradle and skip, with the missing coordinates, where the jars are not in the Gradle user home
 (`RIPPLE_TEST_GRADLE_HOME` and `RIPPLE_TEST_GRADLE8_HOME` filled by running those projects once online). CI's Gradle install does not
-hold these jars, so those 36 skip there until `ci/warm-gradle.sh` builds the four project kinds online once.
+hold these jars, so those 37 skip there until `ci/warm-gradle.sh` builds the four project kinds online once.
 
 The two Gradles need different JDKs. Gradle 9.9.1 needs Java 17 or later and runs on the JDK in `JAVA_HOME` (measured here on JDK
 21 and on JDK 25). Gradle 8.10.2 runs on Java 8 to 23 and dies on a newer one in the build script (`Unsupported class file major
