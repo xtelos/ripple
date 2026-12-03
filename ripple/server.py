@@ -65,11 +65,18 @@ every method call x.m() is unresolved for now, and so is a call under a #[cfg], 
 attribute macro or beside a macro that may define names: read their reasons. In Java, a
 call a supertype from outside the repo could answer, an overload the written argument
 types do not settle, and a call through an interface from outside the repo that a repo
-class may implement are unresolved: read their reasons.
+class may implement are unresolved: read their reasons. For Java, tests_not_listed also names the tests that may reach the symbol
+through a call ripple could not resolve whose name is the symbol's or a caller's (each entry names the call; more than 40 are one
+counted line that says to run every test, and so is what a second search by name would find), and the test that reaches such a
+function by edges. @JAVA_LIMITS@
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 RUNS_CODE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+from .java_tests import JAVA_LIMITS  # noqa: E402
+
+INSTRUCTIONS = INSTRUCTIONS.replace("@JAVA_LIMITS@", JAVA_LIMITS)
 
 
 def build_server(repo: str, test_command: str | None = None, timeout: float = 300, lang: str = "auto") -> MCPServer:
@@ -134,7 +141,9 @@ def build_server(repo: str, test_command: str | None = None, timeout: float = 30
             "TypeScript component that writes <Symbol /> is affected too (it can break when the symbol changes), and a "
             "caller reached through one carries edge_kinds; pass kinds (calls, renders, renderer, implements) to follow fewer. "
             "A Go call through an interface that may dispatch to the symbol or to a caller found is listed apart, under "
-            "may_be_reached_through_interface: possible callers, never complete, not counted in affected and not followed further."
+            "may_be_reached_through_interface: possible callers, never complete, not counted in affected and not followed further. "
+            "For Java, tests_not_listed also names the tests that may reach the symbol through a call ripple could not resolve (each entry names the "
+            "call; more than 40 are one counted line that says to run every test). " + JAVA_LIMITS
         ),
     )
     def impact(symbol: str, depth: int = 5, limit: int = queries.MAX_LISTED, kinds: str = "all") -> dict:

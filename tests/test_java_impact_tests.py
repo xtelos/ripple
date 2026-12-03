@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -357,7 +358,7 @@ def test_the_cli_prints_the_ids_and_the_reasons(make_repo, capsys):
     result = impact(make_repo(junit5_files()))
     text = cli.format_impact(result)
     assert f"  {CARTTEST}CartTest.adds" in text
-    assert "callers that look like tests but have no id `check` can run" in text and "a private test method" in text
+    assert "tests and test-binary code that reach it or may, and are not in the list above" in text and "a private test method" in text
 
 
 @needs_parser
@@ -801,7 +802,7 @@ def test_a_root_with_a_pom_and_a_gradle_file_has_no_id_ripple_does_not_guess_the
         ({"surefire_config": "<configuration><groups>fast</groups></configuration>"}, "<groups>"),
         ({"surefire_config": "<dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId><version>1</version></dependency></dependencies>"}, "its own dependencies"),
         ({"top": "<properties><skipTests>true</skipTests></properties>"}, "skipTests"),
-        ({"top": "<properties><surefire.runOrder>random</surefire.runOrder></properties>"}, "surefire.runOrder"),
+        ({"top": "<properties><surefire.includes>**/Foo*</surefire.includes></properties>"}, "surefire.includes"),  # (was surefire.runOrder: it only orders, so it keeps the ids now)
         ({"build": "<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes><testExclude>**/CartTest.java</testExclude></testExcludes></configuration></plugin></plugins>"}, "compiler plugin"),
         ({"packaging": "<packaging>pom</packaging>"}, "packaging pom"),
         ({"deps": JUPITER + "<dependency><groupId>org.testng</groupId><artifactId>testng</artifactId><version>7.9.0</version></dependency>"}, "TestNG"),
@@ -846,7 +847,7 @@ def test_an_old_surefire_does_not_run_junit5(make_repo):
 
 @needs_parser
 def test_maven_config_in_the_repo_that_narrows_or_activates_leaves_no_id(make_repo):
-    for text, part in (("-Dtest=CartTest\n", "sets -Dtest"), ("-Pfast\n", "activates profiles")):
+    for text, part in (("-Dtest=CartTest\n", "sets the property test"), ("-Pfast\n", "activates profiles")):
         files = junit5_files()
         files[".mvn/maven.config"] = text
         repo = make_repo(files)
@@ -1354,3 +1355,696 @@ def test_gradle_with_a_junit5_test_and_no_framework_line_discovers_nothing_which
     assert graph_of(repo).test_ids == {}
     result = run_check(repo, timeout=900)
     assert result["passed"] is False and result["counts"]["passed"] == 0  # Gradle 9 fails the build: no test was discovered
+
+
+# ---- round 2: a test that reaches the symbol through a helper whose call ripple could not resolve ---------------------------
+
+JUP_IMPORT = "import org.junit.jupiter.api.Test;\n"
+W_CLASS = "package com.acme;\npublic class W {\n    public int wrap() { return new Cart().add(1).total(); }\n    public static int swrap() { return new Cart().add(1).total(); }\n}\n"
+UNRESOLVED_RECEIVER = "org.springframework.Factory.make()"  # a receiver ripple cannot type: the call of `wrap` on it is unresolved
+
+
+def entries_of(result: dict) -> dict[str, dict]:
+    return {e["symbol"]: e for e in result.get("tests_not_listed", [])}
+
+
+def named_anywhere(result: dict, sid: str) -> bool:
+    """The symbol is an entry of its own, or the one a counted line names as its first."""
+    return any(e["symbol"] == sid or f"`{sid}`" in e["reason"] for e in result.get("tests_not_listed", []))
+
+
+def helper_files(extra: dict[str, str]) -> dict[str, str]:
+    return {"pom.xml": pom(), MAIN: CART, "src/main/java/com/acme/W.java": W_CLASS, **extra}
+
+
+@needs_parser
+def test_a_test_that_calls_a_test_helper_whose_own_call_is_unresolved_is_named(make_repo):
+    """cases/chain_recv of the review: the helper is not a test, so nothing named the tests that call it."""
+    files = helper_files({
+        T + "WSupport.java": f"package com.acme;\nclass WSupport {{ static int first() {{ return {UNRESOLVED_RECEIVER}.wrap(); }} }}\n",
+        T + "W3Test.java": f"package com.acme;\n{JUP_IMPORT}class W3Test {{ @Test void viaSupport() {{ WSupport.first(); }} }}\n",
+    })  # fmt: skip
+    result = queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500)
+    found = entries_of(result)
+    assert "com.acme.W3Test.viaSupport()" in found and "com.acme.WSupport.first()" not in found  # the test is named, the helper it runs is covered by it
+    reason = found["com.acme.W3Test.viaSupport()"]["reason"]
+    assert "1 call of the repo lead from it to `com.acme.WSupport.first()`" in reason and "calls `wrap`" in reason and "could not resolve" in reason
+    assert "It has the id `src/test/java/com/acme/W3Test.java::W3Test.viaSupport`, which check runs." in reason
+
+
+@needs_parser
+def test_a_test_that_calls_a_main_method_whose_own_call_is_unresolved_is_named(make_repo):
+    """cases/chain_main: `Svc.first()` is in main code, and its call on a receiver ripple cannot type was skipped (a main file)."""
+    files = helper_files({
+        "src/main/java/com/acme/Svc.java": f"package com.acme;\npublic class Svc {{\n    public int first() {{ return {UNRESOLVED_RECEIVER}.wrap(); }}\n    public int lam() {{ return java.util.stream.Stream.of(1).mapToInt(w -> {UNRESOLVED_RECEIVER}.wrap()).sum(); }}\n}}\n",
+        T + "W4Test.java": f"package com.acme;\n{JUP_IMPORT}class W4Test {{\n    @Test void viaSvc() {{ new Svc().first(); }}\n    @Test void viaLam() {{ new Svc().lam(); }}\n    @Test void other() {{ new Cart(); }}\n}}\n",
+    })  # fmt: skip
+    result = queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500)
+    found = entries_of(result)
+    assert {"com.acme.W4Test.viaSvc()", "com.acme.W4Test.viaLam()"} <= set(found)
+    assert "com.acme.W4Test.other()" not in found and "com.acme.Svc.first()" not in found  # a main method is no test: only the tests that run it
+    assert "src/main/java/com/acme/Svc.java:3" in found["com.acme.W4Test.viaSvc()"]["reason"]
+
+
+@needs_parser
+def test_a_custom_assertion_class_with_a_star_import_does_not_hide_its_tests(make_repo):
+    """cases/chain_star: `import static org.junit.jupiter.api.Assertions.*;` makes `W.swrap()` unresolved (W may be a field it supplies), in the
+    helper AND, for `WAsserts.good`, in a test file that has the same star import. The second search by name finds that test."""
+    star = "import org.junit.jupiter.api.Test;\nimport static org.junit.jupiter.api.Assertions.*;\n"
+    files = helper_files({
+        T + "WAsserts.java": f"package com.acme;\n{star}class WAsserts {{ static void good(W w) {{ assertEquals(1, W.swrap()); }} }}\n",
+        T + "W1Test.java": f"package com.acme;\n{star}class W1Test {{ @Test void viaAsserts() {{ WAsserts.good(new W()); }} }}\n",
+        T + "W2Test.java": f"package com.acme;\n{JUP_IMPORT}class W2Test {{ @Test void viaAssertsExplicit() {{ WAsserts.good(new W()); }} }}\n",
+    })  # fmt: skip
+    result = queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500)
+    assert "com.acme.W2Test.viaAssertsExplicit()" in entries_of(result)  # round one
+    assert named_anywhere(result, "com.acme.W1Test.viaAsserts()")  # its call of `good` is unresolved too: found by the repeated search, and counted
+    counted = next(e for e in result["tests_not_listed"] if e["symbol"].startswith("(1 more"))
+    assert "second search by name" in counted["reason"] and "run every test" in counted["reason"]
+
+
+def chain_files(depth: int) -> dict[str, str]:
+    """DeepTest.deep() calls Chain.c1() -> c2() -> .. -> c<depth>(), whose call of `wrap` is unresolved."""
+    methods = "".join(f"    static int c{i}() {{ return c{i + 1}(); }}\n" for i in range(1, depth))
+    methods += f"    static int c{depth}() {{ return {UNRESOLVED_RECEIVER}.wrap(); }}\n"
+    return helper_files({
+        T + "Chain.java": f"package com.acme;\nclass Chain {{\n{methods}}}\n",
+        T + "DeepTest.java": f"package com.acme;\n{JUP_IMPORT}class DeepTest {{ @Test void deep() {{ Chain.c1(); }} }}\n",
+    })  # fmt: skip
+
+
+@needs_parser
+def test_the_walk_to_the_test_is_five_calls_deep_and_the_helper_is_named_beyond_it(make_repo):
+    near = entries_of(queries.impact(graph_of(make_repo(chain_files(5))), "Cart.add", limit=500))  # the test is 5 calls from c5: found
+    assert "com.acme.DeepTest.deep()" in near and "5 calls of the repo lead from it to `com.acme.Chain.c5()`" in near["com.acme.DeepTest.deep()"]["reason"]
+    far = entries_of(queries.impact(graph_of(make_repo(chain_files(6))), "Cart.add", limit=500))  # 6 calls: the walk stops, the helper holds the entry
+    assert "com.acme.DeepTest.deep()" not in far and "com.acme.Chain.c6()" in far
+    assert "five calls of the repo" in java_tests.JAVA_LIMITS  # and the limit is the one the README, the server and the CLI print
+
+
+@needs_parser
+def test_more_than_forty_names_are_one_counted_line_that_says_to_run_every_test(make_repo):
+    def many(n: int) -> dict:
+        tests = "".join(f"    @Test void t{i}() {{ {UNRESOLVED_RECEIVER}.wrap(); }}\n" for i in range(n))
+        files = helper_files({T + "ManyTest.java": f"package com.acme;\n{JUP_IMPORT}class ManyTest {{\n{tests}}}\n"})
+        return queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500)
+
+    result = many(41)
+    counted = [e for e in result["tests_not_listed"] if e["symbol"].startswith("(")]
+    assert len(counted) == 1 and "41 tests and helpers" in counted[0]["symbol"] and "run every test" in counted[0]["reason"]
+    assert not any(e["symbol"].startswith("com.acme.ManyTest.t") for e in result["tests_not_listed"])  # not one line each
+    assert sum(e["symbol"].startswith("com.acme.ManyTest.t") for e in many(40)["tests_not_listed"]) == 40  # the cap is more than 40, not 40
+
+
+@needs_parser
+def test_a_call_of_another_name_names_nothing(make_repo):
+    files = helper_files({
+        T + "WSupport.java": f"package com.acme;\nclass WSupport {{ static int first() {{ return {UNRESOLVED_RECEIVER}.somethingElse(); }} }}\n",
+        T + "W3Test.java": f"package com.acme;\n{JUP_IMPORT}class W3Test {{ @Test void viaSupport() {{ WSupport.first(); }} }}\n",
+    })  # fmt: skip
+    result = queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500)
+    assert "com.acme.W3Test.viaSupport()" not in entries_of(result) and "com.acme.WSupport.first()" not in entries_of(result)
+
+
+@needs_parser
+def test_an_unresolved_new_of_a_reached_class_names_its_test_as_an_unresolved_call_does(make_repo):
+    """`holder.new Line()` is unresolved (qualified inner-class creation), and the name it ends in is the class's: the constructor of Line is
+    `<init>`, and the entry must find its test by `Line`."""
+    files = helper_files({
+        "src/main/java/com/acme/Holder.java": "package com.acme;\npublic class Holder { public class Line { public Line() { new Cart().add(1); } } }\n",
+        T + "LineTest.java": f"package com.acme;\n{JUP_IMPORT}class LineTest {{ @Test void makes() {{ new Holder().new Line(); }} }}\n",
+    })  # fmt: skip
+    graph = graph_of(make_repo(files))
+    assert any(u.caller == "com.acme.LineTest.makes()" and u.text == "Line" for u in graph.unresolved), "the premise: the `new` is unresolved"
+    result = queries.impact(graph, "Cart.add", limit=500)
+    assert "calls `Line` at line" in entries_of(result)["com.acme.LineTest.makes()"]["reason"]
+
+
+# ---- round 2: Gradle, an id only for a script made of shapes ripple knows -------------------------------------------------
+
+KTS_PLATFORM = (
+    "plugins { java }\nrepositories { mavenCentral() }\ndependencies {\n  testImplementation(platform(\"org.junit:junit-bom:5.11.3\"))\n"
+    "  testImplementation(\"org.junit.jupiter:junit-jupiter\")\n  testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")\n}\n"
+    "tasks.test { useJUnitPlatform() }\n"
+)
+
+
+def kts(build: str, settings: str = 'rootProject.name = "matrix"\n') -> dict[str, str]:
+    files = gradle(build, settings)
+    files["build.gradle.kts"] = files.pop("build.gradle")
+    files["settings.gradle.kts"] = files.pop("settings.gradle")
+    return files
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "build,part",
+    [
+        ("tasks.test { useJUnitPlatform(); isEnabled = false }\n", "isEnabled = false"),  # the Kotlin spelling of `enabled`
+        ("tasks.test { useJUnitPlatform(); isScanForTestClasses = false }\n", "isScanForTestClasses"),
+        ("tasks.test { useJUnitPlatform(); setEnabled(false) }\n", "setEnabled(false)"),
+        ("tasks.named(\"test\") { useJUnitPlatform(); onlyIf { false } }\n", "onlyIf"),
+        ("tasks.test.configure { enabled = false }\n", "tasks.test.configure"),
+        ("tasks.withType<Test>().configureEach { useJUnitPlatform(); exclude(\"**/*\") }\n", "exclude"),
+        ("tasks.getByName(\"test\").enabled = false\n", "tasks.getByName"),
+        ("tasks.test { useJUnitPlatform(); filter { includeTestsMatching(\"Other\") } }\n", "filter"),
+        ("tasks.test { useJUnitPlatform(); setExcludes(listOf(\"**/Cart*\")) }\n", "setExcludes"),
+        ("tasks.test { useJUnitPlatform(); setTestNameIncludePatterns(listOf(\"*Other*\")) }\n", "setTestNameIncludePatterns"),
+        ("tasks.test { useJUnitPlatform(); systemProperty(\"a\", System.getProperty(\"b\")) }\n", "System.getProperty"),
+        ("tasks.register(\"extra\") { }\n", "tasks.register"),
+        ("gradle.projectsEvaluated { }\n", "gradle.projectsEvaluated"),
+    ],
+)
+def test_a_kotlin_script_with_a_statement_ripple_does_not_know_leaves_no_id_whatever_the_spelling(make_repo, build, part):
+    graph = graph_of(make_repo(kts(KTS_PLATFORM.replace("tasks.test { useJUnitPlatform() }\n", "") + build)))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "build,part",
+    [
+        ("def u = 'https://x'\ntest { useJUnitPlatform()\n enabled = false }\n", "enabled = false"),  # `//` inside a string is no comment
+        ("test { useJUnitPlatform(); setEnabled(false) }\n", "setEnabled(false)"),
+        ("tasks.getByName('test').setEnabled(false)\n", "tasks.getByName"),
+        ("test { useJUnitPlatform(); setExcludes(['**/Cart*']) }\n", "setExcludes"),
+        ("test { useJUnitPlatform(); setTestNameIncludePatterns(['*Other*']) }\n", "setTestNameIncludePatterns"),
+        ("if (project.hasProperty('x')) { test { useJUnitPlatform() } }\n", "if (project.hasProperty"),
+        ("test { useJUnitPlatform()\n  onlyIf { false } }\n", "onlyIf"),
+        ("test { useJUnitPlatform(); ignoreFailures = true }\n", "ignoreFailures"),
+        ("buildscript { dependencies { classpath 'x:y:1' } }\n", "buildscript"),
+        ("task extra { }\n", "task extra"),
+        ("plugins { id 'java'; alias(libs.plugins.boot) }\n", "alias(libs.plugins.boot)"),
+        ("plugins { id 'java'; id 'org.jetbrains.kotlin.jvm' version '2.0.0' }\n", "org.jetbrains.kotlin.jvm"),
+        ("project(':a') { test { useJUnitPlatform() } }\n", "project(':a')"),
+    ],
+)
+def test_a_groovy_script_with_a_statement_ripple_does_not_know_leaves_no_id_whatever_the_spelling(make_repo, build, part):
+    graph = graph_of(make_repo(gradle(PLATFORM.replace("test { useJUnitPlatform() }\n", "test { useJUnitPlatform() }\n") + build)))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+def test_a_settings_script_that_hooks_into_the_build_leaves_no_id(make_repo):
+    settings = "rootProject.name = 'matrix'\ngradle.projectsEvaluated { g -> g.rootProject.tasks.getByName('test').enabled = false }\n"
+    graph = graph_of(make_repo(gradle(PLATFORM, settings)))
+    assert graph.test_ids == {} and "settings.gradle says `gradle.projectsEvaluated" in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+def test_a_root_script_that_configures_another_project_leaves_every_project_without_an_id_with_a_neutral_reason(make_repo):
+    files = {"settings.gradle": "rootProject.name = 'root'\ninclude 'a'\n", "build.gradle": "project(':a') { test { useJUnitPlatform() } }\n", "gradle.properties": "org.gradle.offline=true\n"}
+    files.update({f"a/{rel}": text for rel, text in junit5_files().items() if rel != "pom.xml"})
+    files["a/build.gradle"] = PLATFORM.replace("test { useJUnitPlatform() }\n", "")  # (no framework line: the root's block is what makes it JUnit 5)
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {}
+    text = reason_of(graph)
+    assert "says `project(':a')" in text and "may configure other projects" in text and "never discovered" not in text, text  # not the false "never discovered"
+
+
+@needs_parser
+@pytest.mark.parametrize("tool", ["groovy", "kts"])
+def test_the_shapes_ripple_knows_keep_their_ids_in_groovy_and_in_kotlin(make_repo, tool):
+    expected = set(LISTED5) | {"com.acme.CartChecks.checks()"}
+    graph = graph_of(make_repo(gradle(PLATFORM) if tool == "groovy" else kts(KTS_PLATFORM)))
+    assert set(graph.test_ids) == expected, reason_of(graph)
+
+
+@needs_parser
+def test_the_usual_settings_of_the_test_task_the_java_block_and_the_testing_suites_block_keep_their_ids(make_repo, tmp_path):
+    expected = set(LISTED5) | {"com.acme.CartChecks.checks()"}
+    extras = (
+        "java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }\ngroup = 'com.acme'\nversion = '1.0'\n"
+        "tasks.withType(JavaCompile) { options.encoding = 'UTF-8'; options.compilerArgs << '-Xlint:all' }\n"
+        "test { useJUnitPlatform(); maxParallelForks = 2; failFast = true; jvmArgs '-Xmx1g'; systemProperty 'a', 'b'; testLogging { events 'passed', 'failed' } }\n"
+        "layout.buildDirectory = file('out')\n"
+    )
+    graph = graph_of(make_repo(gradle(PLATFORM + extras)))
+    assert set(graph.test_ids) == expected, reason_of(graph)
+    suites = "plugins { id 'java' }\nrepositories { mavenCentral() }\ntesting { suites { test { useJUnitJupiter('5.11.3') } } }\n"
+    (tmp_path / "build.gradle").write_text(suites)
+    graph = graph_of(tmp_path)
+    assert set(graph.test_ids) == expected, reason_of(graph)
+
+
+@needs_parser
+def test_a_multi_project_build_is_read_script_by_script(make_repo):
+    files = {"settings.gradle": "rootProject.name = 'root'\ninclude 'a'\n", "build.gradle": "", "gradle.properties": "org.gradle.offline=true\n"}
+    files.update({f"a/{rel}": text for rel, text in junit5_files().items() if rel != "pom.xml"})
+    files["a/build.gradle"] = PLATFORM
+    assert graph_of(make_repo(files)).test_ids["com.acme.CartTest.adds()"].startswith("a/")
+    files["a/build.gradle"] = PLATFORM + "test { enabled = false }\n"
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {} and "says `enabled = false`" in reason_of(graph)
+
+
+def test_the_gradle_grammar_reads_strings_and_comments_the_way_groovy_does():
+    from ripple.java_tests import GradleScript
+
+    ok = GradleScript("plugins { id 'java' } // enabled = false\n/* test { enabled = false } */\ndef u = 'https://x//y'\n")
+    assert ok.unknown is None and ok.plugins == ["java"]
+    assert GradleScript("def u = 'https://x'; test { enabled = false }\n").unknown == ("enabled = false", "test { enabled = false }")
+    assert GradleScript('test { systemProperty "a", "${x.y}" }\n').unknown is None  # a plain reference in a template
+    assert GradleScript('test { systemProperty "a", "${System.exit(1)}" }\n').unknown is not None  # code in a template
+    assert GradleScript("test { jvmArgs '-Dx=\\\"y\\\"' }\n").unknown is None  # an escaped quote does not end the string
+    assert GradleScript("test {\n  useJUnitPlatform()\n  jvmArgs '-Xmx1g',\n    '-Xms1g'\n}\n").unknown is None  # a line that ends with a comma goes on
+
+
+# ---- round 2: Maven, an id only for a pom made of shapes ripple knows ---------------------------------------------------------
+
+PHASED = "<executions><execution><id>default-test</id><phase>{phase}</phase></execution></executions>"
+ACTIVE = "<profiles><profile><id>d</id><activation><activeByDefault>true</activeByDefault></activation>{body}</profile></profiles>"
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "kwargs,part",
+    [
+        ({"surefire_config": PHASED.format(phase="none")}, "default-test a <phase>"),  # the execution of `mvn test` itself, moved off it
+        ({"surefire_config": PHASED.format(phase="integration-test")}, "default-test a <phase>"),
+        ({"top": ACTIVE.format(body="<properties><maven.test.skip.exec>true</maven.test.skip.exec></properties>")}, "maven.test.skip.exec"),  # a profile's properties are read
+        ({"top": ACTIVE.format(body="<properties><test>Other</test></properties>")}, "property test"),
+        ({"top": ACTIVE.format(body="<properties><surefire.excludes>**/CartTest*</surefire.excludes></properties>")}, "surefire.excludes"),
+        ({"top": "<properties><maven.test.skip>true</maven.test.skip></properties>"}, "maven.test.skip"),
+        ({"top": "<properties><dependenciesToScan>x</dependenciesToScan></properties>"}, "dependenciesToScan"),
+        ({"build": "<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><skip>true</skip></configuration></plugin></plugins>"}, "compiler plugin's <skip>"),
+        ({"build": "<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><executions><execution><id>default-testCompile</id><phase>none</phase></execution></executions></plugin></plugins>"}, "compiler execution a <phase>"),
+        ({"build": "<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.0</version></plugin></plugins>"}, "build-helper-maven-plugin"),
+        ({"build": "<extensions><extension><groupId>x</groupId><artifactId>y</artifactId><version>1</version></extension></extensions>"}, "<build><extensions>"),
+        ({"top": "<foo>bar</foo>"}, "<foo>"),
+        ({"packaging": "<packaging>weird</packaging>"}, "packaging weird"),
+    ],
+)
+def test_a_pom_with_a_shape_ripple_does_not_know_leaves_no_id(make_repo, kwargs, part):
+    graph = graph_of(make_repo(with_pom(**kwargs)))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"top": "<properties><surefire.version>3.5.2</surefire.version><junit.version>5.11.3</junit.version><my.own>x</my.own></properties>"},
+        {"top": "<properties><surefire.runOrder>random</surefire.runOrder><argLine>-Xmx1g</argLine><maven.compiler.release>21</maven.compiler.release></properties>"},
+        {"build": "<plugins><plugin><artifactId>maven-jar-plugin</artifactId><configuration><skipIfEmpty>true</skipIfEmpty></configuration></plugin><plugin><groupId>org.jacoco</groupId><artifactId>jacoco-maven-plugin</artifactId><version>0.8.12</version></plugin></plugins>"},
+        {"build": "<plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><release>21</release><compilerArgs><arg>-Xlint:all</arg></compilerArgs></configuration></plugin></plugins>"},
+        {"build": "<finalName>app</finalName><resources><resource><directory>src/main/resources</directory></resource></resources>"},
+    ],
+)
+def test_a_pom_made_of_known_shapes_keeps_its_ids(make_repo, kwargs):
+    graph = graph_of(make_repo(with_pom(**kwargs)))
+    assert len(graph.test_ids) == len(LISTED5), reason_of(graph)
+
+
+@needs_parser
+def test_a_surefire_version_held_in_a_property_does_not_withhold_every_id(make_repo):
+    """cases/sfversion_prop: `<version>${surefire.version}</version>` with the property set is only the plugin's version."""
+    files = junit5_files()
+    files["pom.xml"] = pom().replace("<version>3.5.2</version>", "<version>${surefire.version}</version>").replace("</properties>", "<surefire.version>3.5.2</surefire.version></properties>", 1)
+    assert len(graph_of(make_repo(files)).test_ids) == len(LISTED5)
+    files["pom.xml"] = files["pom.xml"].replace("<surefire.version>3.5.2</surefire.version>", "<surefire.version>2.12.4</surefire.version>")
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {} and "pins surefire to 2.12.4" in reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "text,part",
+    [
+        ("-Dmaven.test.skip.exec=true\n", "maven.test.skip.exec"),
+        ("-D test=CartTest\n", "test"),
+        ("-pl b\n", "-pl b"),
+        ("-f other/pom.xml\n", "-f other/pom.xml"),
+        ("--projects b\n", "--projects b"),
+        ("-Dsurefire.excludes=**/*\n", "surefire.excludes"),
+    ],
+)
+def test_maven_config_says_only_what_ripple_knows_leaves_the_tests_alone(make_repo, text, part):
+    files = junit5_files()
+    files[".mvn/maven.config"] = text
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+def test_maven_config_and_jvm_config_that_only_say_how_maven_talks_keep_the_ids(make_repo):
+    files = junit5_files()
+    files[".mvn/maven.config"] = "-o\n-B\n-ntp\n-T4\n-Dmaven.repo.local=/x/.m2\n-Dsurefire.version=3.5.2\n"
+    files[".mvn/jvm.config"] = "-Xmx512m\n-XX:+UseParallelGC\n-Dfile.encoding=UTF-8\n"
+    assert len(graph_of(make_repo(files)).test_ids) == len(LISTED5)
+
+
+@needs_parser
+def test_a_maven_extension_in_the_repo_leaves_no_id(make_repo):
+    files = junit5_files()
+    files[".mvn/extensions.xml"] = "<extensions><extension><groupId>x</groupId><artifactId>y</artifactId><version>1</version></extension></extensions>"
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {} and "extensions.xml" in reason_of(graph)
+
+
+def test_the_properties_the_test_run_reads_are_the_ones_the_plugin_descriptors_list():
+    """READ_BY_THE_TEST_RUN is data read off META-INF/maven/plugin.xml of the surefire, compiler and resources plugins the cache holds (the
+    mojos of the lifecycle's test phase): this derives it again, so a name this list lacks is one the jars do not read."""
+    import re
+    import zipfile
+
+    root = Path(os.environ.get("RIPPLE_TEST_M2", "/tmp/java-inv-m2")) / "org/apache/maven/plugins"
+    wanted = (("maven-surefire-plugin", "3.5.2", ("test",)), ("maven-compiler-plugin", "3.13.0", ("compile", "testCompile")), ("maven-resources-plugin", "3.3.1", ("resources", "testResources")))
+    names: set[str] = set()
+    for artifact, version, goals in wanted:
+        jar = root / artifact / version / f"{artifact}-{version}.jar"
+        if not jar.is_file():
+            pytest.skip(f"no {jar} (the Maven cache of the live tests)")
+        xml = zipfile.ZipFile(jar).read("META-INF/maven/plugin.xml").decode()
+        for mojo in re.findall(r"<mojo>.*?</mojo>", xml, flags=re.S):
+            if re.search(r"<goal>(.*?)</goal>", mojo).group(1) in goals:
+                names |= set(re.findall(r"\$\{([\w.\-]+)\}", mojo.split("<configuration>")[-1]))
+    expressions = {  # what the descriptors write for the model and the session, which a pom property cannot be
+        "project", "session", "session.parallel", "plugin", "plugin.artifactMap", "mojoExecution", "project.artifact", "project.artifactMap",
+        "project.compileClasspathElements", "project.compileSourceRoots", "project.testClasspathElements", "project.testCompileSourceRoots",
+        "project.resources", "project.testResources",
+    }  # fmt: skip
+    assert names - expressions == set(java_tests.READ_BY_THE_TEST_RUN)
+    assert java_tests.INERT_PROPERTIES <= java_tests.READ_BY_THE_TEST_RUN
+    narrowing = java_tests.READ_BY_THE_TEST_RUN - java_tests.INERT_PROPERTIES
+    assert {"skipTests", "maven.test.skip", "maven.test.skip.exec", "test", "groups", "excludedGroups", "surefire.excludes", "surefire.includes", "maven.main.skip"} <= narrowing
+
+
+@needs_parser
+def test_a_module_whose_dependency_on_another_module_of_the_build_brings_the_junit_platform_has_no_junit4_id(make_repo):
+    """cases/mm_kit: `kit` has a compile dependency on junit-jupiter and `app` (junit:junit 4.13.2) depends on `kit`: surefire picks the JUnit
+    Platform for app, and the JUnit 4 test never runs (measured: `mvn test` is green with none run)."""
+    kit = pom(deps=JUPITER.replace("<scope>test</scope>", "")).replace("<artifactId>matrix</artifactId>", "<artifactId>kit</artifactId>")
+    dependency = "<dependency><groupId>com.acme</groupId><artifactId>kit</artifactId><version>1.0</version></dependency>"
+    app = pom(deps=JUNIT4 + dependency).replace("<artifactId>matrix</artifactId>", "<artifactId>app</artifactId>")
+    files = {
+        "pom.xml": pom(deps="", top="<modules><module>kit</module><module>app</module></modules>", packaging="<packaging>pom</packaging>"),
+        "kit/pom.xml": kit, "kit/src/main/java/com/acme/Cart.java": CART,
+        "app/pom.xml": app,
+        "app/src/test/java/com/acme/OldTest.java": "package com.acme;\n\nimport org.junit.Test;\n\npublic class OldTest {\n    @Test public void old() { new Cart().add(1); }\n}\n",
+    }  # fmt: skip
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {} and "org.junit.jupiter:junit-jupiter puts the JUnit Platform on the class path" in why(graph, "com.acme.OldTest.old()")
+    files["kit/pom.xml"] = pom(deps=JUPITER).replace("<artifactId>matrix</artifactId>", "<artifactId>kit</artifactId>")  # test scope is not inherited
+    graph = graph_of(make_repo(files))
+    assert list(graph.test_ids) == ["com.acme.OldTest.old()"], why(graph, "com.acme.OldTest.old()")
+
+
+@needs_parser
+def test_a_class_with_a_static_suite_has_no_id_unless_it_only_adapts_itself(make_repo):
+    """cases/suite4 and suite4a: mvn ran only the tests the suite returned; the JUnit4TestAdapter(XTest.class) form returns the class's own."""
+    other = "public static junit.framework.Test suite() { return new junit.framework.TestSuite(Three.class); }\n    public static class Three extends junit.framework.TestCase { public void testO() { } }"
+    adapter = "public static junit.framework.Test suite() { return new junit.framework.JUnit4TestAdapter(XTest.class); }"
+    for body, ok in ((other, False), (adapter, True)):
+        files = one_test("import org.junit.*;", "    @Test public void t() { new Cart().add(1); }\n    " + body, deps=JUNIT4 + VINTAGE)
+        graph = graph_of(make_repo(files))
+        assert (list(graph.test_ids) == ["com.acme.XTest.t()"]) is ok, why(graph, "com.acme.XTest.t()")
+        if not ok:
+            assert "declares a static suite()" in why(graph, "com.acme.XTest.t()")
+
+
+@needs_parser
+def test_a_top_level_class_with_a_dollar_in_its_name_has_no_id_under_maven(make_repo):
+    name = "Do$larTest"
+    body = f"package com.acme;\nimport org.junit.jupiter.api.Test;\nclass {name} {{ @Test void dol() {{ new Cart().add(1); }} }}\n"
+    files = junit5_files()
+    files[T + f"{name}.java"] = body
+    graph = graph_of(make_repo(files))
+    assert f"com.acme.{name}.dol()" not in graph.test_ids and "default excludes (`**/*$*`)" in why(graph, f"com.acme.{name}.dol()")
+
+
+@needs_parser
+def test_an_inherited_overload_is_an_overload_and_an_override_is_not(make_repo):
+    """cases/ids1 and inh4: `InhTest extends B1`, B1 has t(TestInfo) and InhTest has t(): an id for InhTest.t runs both. u() is overridden with the
+    same parameters, which is one method."""
+    files = one_test("import org.junit.jupiter.api.*;", "")
+    files[T + "XTest.java"] = "package com.acme;\n"  # (one_test's class is not wanted here)
+    files[T + "B1.java"] = "package com.acme;\nimport org.junit.jupiter.api.*;\nclass B1 { @Test void t(TestInfo i) { new Cart().add(1); } @Test void u() { new Cart().add(1); } void v(int x) { } }\n"
+    files[T + "InhTest.java"] = (
+        "package com.acme;\nimport org.junit.jupiter.api.*;\nclass InhTest extends B1 {\n"
+        "    @Test void t() { new Cart().add(1); }\n    @Test void u() { new Cart().add(1); }\n    @Test void v() { new Cart().add(1); }\n    @Test void own() { new Cart().add(1); }\n}\n"
+    )
+    graph = graph_of(make_repo(files))
+    assert "com.acme.InhTest.t()" not in graph.test_ids and "declared more than once" in why(graph, "com.acme.InhTest.t()")
+    assert "com.acme.InhTest.v()" not in graph.test_ids and "declared more than once" in why(graph, "com.acme.InhTest.v()")
+    assert {"com.acme.InhTest.u()", "com.acme.InhTest.own()"} <= set(graph.test_ids)
+
+
+@needs_parser
+def test_an_inherited_overload_in_a_junit4_class_leaks_into_every_run_of_it(make_repo):
+    """cases/inh4 (the vintage engine): `Bas { @Test t(); t(int); @Test w() }`, `SubTest extends Bas { @Test t(); @Test own() }`: on intact code
+    `check SubTest.t` fails (no test ran) and `SubTest.own` runs two."""
+    files = one_test("import org.junit.*;", "", deps=JUNIT4 + VINTAGE)
+    files[T + "XTest.java"] = "package com.acme;\n"
+    files[T + "Bas.java"] = "package com.acme;\nimport org.junit.*;\npublic class Bas {\n    @Test public void t() { new Cart().add(1); }\n    public void t(int x) { }\n    @Test public void w() { new Cart().add(1); }\n}\n"
+    files[T + "SubTest.java"] = "package com.acme;\nimport org.junit.*;\npublic class SubTest extends Bas {\n    @Test public void t() { new Cart().add(1); }\n    @Test public void own() { new Cart().add(1); }\n}\n"
+    graph = graph_of(make_repo(files))
+    assert "com.acme.SubTest.t()" not in graph.test_ids and "com.acme.SubTest.own()" not in graph.test_ids
+    assert "overloads the test t" in why(graph, "com.acme.SubTest.own()")
+
+
+@needs_parser
+def test_creating_a_build_src_or_a_maven_extension_after_the_index_rebuilds_the_ids(make_repo, tmp_path):
+    repo = make_repo(gradle(PLATFORM))
+    cache_dir = tmp_path / "cache"
+    graph, hit = load_graph(repo, cache_dir, profile=JAVA)
+    assert not hit and len(graph.test_ids) > 0
+    for rel, text in (("buildSrc/build.gradle", ""), ("buildSrc/src/main/groovy/c.gradle", "")):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        after, hit = load_graph(repo, cache_dir, profile=JAVA)
+        assert not hit and after.test_ids == {} and "buildSrc" in reason_of(after), rel
+        shutil.rmtree(repo / "buildSrc")
+        again, hit = load_graph(repo, cache_dir, profile=JAVA)
+        assert not hit and len(again.test_ids) == len(graph.test_ids), rel
+
+
+@needs_parser
+def test_adding_a_maven_extension_after_the_index_rebuilds_the_ids(make_repo, tmp_path):
+    repo = make_repo(junit5_files())
+    cache_dir = tmp_path / "cache"
+    graph, hit = load_graph(repo, cache_dir, profile=JAVA)
+    assert not hit and len(graph.test_ids) == len(LISTED5)
+    (repo / ".mvn").mkdir()
+    (repo / ".mvn" / "extensions.xml").write_text("<extensions/>")
+    after, hit = load_graph(repo, cache_dir, profile=JAVA)
+    assert not hit and after.test_ids == {} and "extensions.xml" in reason_of(after)
+
+
+# ---- round 2: the advice an entry prints is something check takes ----------------------------------------------------------------
+
+ADVICE_TARGET = re.compile(r"`([^`\s]+\.java(?:::[\w.$]+)?)`")
+
+
+def advised(text: str) -> list[str]:
+    """The files and classes the advice in a reason tells to pass to check (a module is a directory: `check <dir>` takes it as it is)."""
+    return ADVICE_TARGET.findall(text)
+
+
+def advice_files() -> dict[str, str]:
+    files = junit5_files()
+    files[T + "Base1.java"] = "package com.acme;\nimport org.junit.jupiter.api.*;\nabstract class Base1 { @BeforeEach void setUp() { new Cart().add(2); } }\n"
+    files[T + "SubLTest.java"] = "package com.acme;\nimport org.junit.jupiter.api.*;\nclass SubLTest extends Base1 { @Test void subl() { } }\n"
+    files[T + "Far.java"] = "package com.acme;\nclass Far { static void far() { new Cart().add(3); } }\n"
+    files[T + "FldBase.java"] = "package com.acme;\nabstract class FldBase { final Cart c = new Cart().add(4); }\n"
+    files[T + "FldSubTest.java"] = "package com.acme;\nimport org.junit.jupiter.api.*;\nclass FldSubTest extends FldBase { @Test void fldsub() { } }\n"
+    files[T + "MyExt.java"] = (
+        "package com.acme;\nimport org.junit.jupiter.api.extension.*;\nclass MyExt implements BeforeEachCallback { public void beforeEach(ExtensionContext c) { new Cart().add(5); } }\n"
+    )
+    files[T + "ExtTest.java"] = "package com.acme;\nimport org.junit.jupiter.api.*;\nimport org.junit.jupiter.api.extension.ExtendWith;\n@ExtendWith(MyExt.class)\nclass ExtTest { @Test void ext() { } }\n"
+    return files
+
+
+@needs_parser
+def test_the_advice_of_an_entry_never_names_a_file_or_class_check_refuses(make_repo):
+    repo = make_repo(advice_files())
+    graph = graph_of(repo)
+    result = queries.impact(graph, "Cart.add", limit=500)
+    project = java_check.find_project(repo)
+    given = 0
+    for entry in result["tests_not_listed"]:
+        for target in advised(entry["reason"]):
+            wants = java_check.parse_wants(repo, project, [target])  # raises ValueError where check refuses it
+            assert wants, target
+            given += 1
+    assert given >= 5, given  # (the premise: the matrix does give advice)
+    for rel, how in graph.tests_withheld.items():
+        if graph.symbols[rel].kind == "module":  # every test source file holds its own advice, whatever it is
+            for target in advised(how):
+                assert java_check.parse_wants(repo, project, [target]), (rel, target)
+
+
+@needs_parser
+def test_the_advice_for_a_base_class_names_its_subclasses_and_for_a_helper_file_the_module(make_repo):
+    graph = graph_of(make_repo(advice_files()))
+    result = queries.impact(graph, "Cart.add", limit=500)
+    named = {e["symbol"]: e["reason"] for e in result["tests_not_listed"]}
+    lifecycle = graph.tests_withheld["com.acme.Base1.setUp()"]
+    assert "Base1 is abstract" in lifecycle and f"`{T}SubLTest.java::SubLTest`" in lifecycle and "pass the class (`" + T + "Base1.java::Base1`" not in lifecycle
+    assert "pass the file (`" + T + "CartTest.java`)" in graph.tests_withheld["com.acme.CartTest.setUp()"] or "CartTest.java::CartTest" in graph.tests_withheld["com.acme.CartTest.setUp()"]
+    assert "check` with no arguments" in named["com.acme.Far.far()"] and "pass the file" not in named["com.acme.Far.far()"]  # the file holds no test
+    assert f"`{T}FldSubTest.java::FldSubTest`" in named["com.acme.FldBase"] and "pass the file" not in named["com.acme.FldBase"]
+    assert "pass the file (`" + T + "ExtTest.java`)" in graph.tests_withheld[T + "ExtTest.java"]
+    assert "check` with no arguments" in graph.tests_withheld[T + "MyExt.java"]
+
+
+@needs_parser
+def test_a_file_in_a_module_whose_tests_have_no_id_is_given_no_command(make_repo):
+    files = junit5_files()
+    files["pom.xml"] = pom(surefire_config="<configuration><skipTests>true</skipTests></configuration>")
+    graph = graph_of(make_repo(files))
+    assert graph.test_ids == {}
+    for rel, how in graph.tests_withheld.items():
+        if graph.symbols[rel].kind == "module":
+            assert advised(how) == [] and "ripple gives no command for it" in how, (rel, how)
+
+
+# ---- round 2: the limits, once ---------------------------------------------------------------------------------------------------
+
+LIMIT_KEYS = (
+    "implicit calls", "methods the JDK or a library calls back", "method references", "reflection", "Lombok", "no resolved call reaches",
+    "more than five calls",
+)
+
+
+def test_the_limits_of_what_impact_names_for_java_are_one_list_that_the_readme_the_server_and_the_cli_each_say_whole(tmp_path):
+    import sys
+
+    from conftest import FIXTURES
+    from stdio_client import StdioClient
+
+    from ripple import server
+
+    assert len(java_tests.LIMITS) == len(LIMIT_KEYS) == 7
+    for key in LIMIT_KEYS:
+        assert sum(key in item for item in java_tests.LIMITS) == 1, key
+    sentence = java_tests.JAVA_LIMITS
+    assert all(item in sentence for item in java_tests.LIMITS) and sentence.startswith("A Java test") and sentence.endswith("depth asked.") and "\n" not in sentence
+    assert sentence in server.INSTRUCTIONS
+    client = StdioClient([sys.executable, "-m", "ripple", "serve", "--repo", str(FIXTURES / "shop")], env={"RIPPLE_CACHE_DIR": str(tmp_path)})
+    try:
+        client.initialize()
+        tools = {t["name"]: t for t in client.request("tools/list")["result"]["tools"]}
+    finally:
+        assert client.close() == 0
+    assert sentence in tools["impact"]["description"]
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    section = readme[readme.index("**Java tests in `impact`.**") : readme.index("Java is read by tree-sitter too")]
+    assert sentence in section
+
+
+@needs_parser
+def test_the_cli_prints_the_limits_after_a_java_answer_and_after_no_other(make_repo):
+    from ripple.profile import PYTHON
+
+    text = cli.format_impact(impact(make_repo(junit5_files())))
+    assert java_tests.JAVA_LIMITS in text
+    python = make_repo({"a.py": "def f():\n    return 1\n\n\ndef test_f():\n    assert f() == 1\n"})
+    assert java_tests.JAVA_LIMITS not in cli.format_impact(queries.impact(build_graph(python, PYTHON), "f"))
+
+
+def limit_files(extra: dict[str, str], body: str, imports: str = "") -> dict[str, str]:
+    files = {"pom.xml": pom(), MAIN: CART, **extra}
+    files[T + "LimitTest.java"] = f"package com.acme;\nimport org.junit.jupiter.api.Test;\n{imports}\nclass LimitTest {{\n    @Test void reaches() {{ {body} }}\n}}\n"
+    return files
+
+
+def reaches(make_repo, files: dict[str, str], query: str = "Cart.add") -> bool:
+    """Whether the test `LimitTest.reaches()` is in a list of impact: tests, or tests_not_listed (named, or as the first of a counted line)."""
+    result = queries.impact(graph_of(make_repo(files)), query, limit=500)
+    return "com.acme.LimitTest.reaches()" in {t["symbol"] for t in result["tests"]} or named_anywhere(result, "com.acme.LimitTest.reaches()")
+
+
+MAIN_CLASS = "package com.acme;\npublic class {name} {{ {body} }}\n"
+CALL = "new Cart().add(1);"
+LIMIT_CASES = {  # each says what a named limit leaves out: a test that really reaches Cart.add (run against a JDK by the live script) and is in no list
+    "implicit_toString": ({"src/main/java/com/acme/S.java": MAIN_CLASS.format(name="S", body=f'public String toString() {{ {CALL} return "s"; }}')}, 'String x = "" + new S();'),
+    "implicit_equals": (
+        {"src/main/java/com/acme/E.java": MAIN_CLASS.format(name="E", body=f"public boolean equals(Object o) {{ {CALL} return true; }} public int hashCode() {{ return 1; }}")},
+        "java.util.List.of(new E()).contains(new E());",
+    ),
+    "implicit_close": (
+        {"src/main/java/com/acme/R.java": MAIN_CLASS.format(name="R", body=f"public void close() {{ {CALL} }}").replace("public class R", "public class R implements AutoCloseable")},
+        "try (R r = new R()) { }",
+    ),
+    "implicit_iterator": (
+        {"src/main/java/com/acme/I.java": MAIN_CLASS.format(name="I", body=f"public java.util.Iterator<Integer> iterator() {{ {CALL} return java.util.List.of(1).iterator(); }}").replace("public class I", "public class I implements Iterable<Integer>")},
+        "for (int i : new I()) { }",
+    ),
+    "jdk_callback": (
+        {"src/main/java/com/acme/Job.java": MAIN_CLASS.format(name="Job", body=f"public void run() {{ {CALL} }}").replace("public class Job", "public class Job implements Runnable")},
+        "new Thread(new Job()).run();",
+    ),
+    "method_reference": (
+        {"src/main/java/com/acme/Helper.java": MAIN_CLASS.format(name="Helper", body=f"public static int go() {{ {CALL} return 1; }}")},
+        "java.util.function.Supplier<Integer> s = Helper::go; s.get();",
+    ),
+    "reflection": (
+        {"src/main/java/com/acme/Maker.java": MAIN_CLASS.format(name="Maker", body=f"public Maker() {{ {CALL} }}")},
+        'try { Class.forName("com.acme.Maker").getDeclaredConstructor().newInstance(); } catch (Exception e) { throw new RuntimeException(e); }',
+    ),
+}
+
+
+@needs_parser
+@pytest.mark.parametrize("name", sorted(LIMIT_CASES))
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a stated limit (java_tests.LIMITS): the test reaches the symbol and no list names it. When one is fixed the mark goes, and so does the item")
+def test_what_a_stated_limit_leaves_out_is_left_out(make_repo, name):
+    extra, body = LIMIT_CASES[name]
+    assert reaches(make_repo, limit_files(extra, body))
+
+
+@needs_parser
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a stated limit (no resolved call reaches the symbol): the collection is asked only about symbols some edge reaches (queries.py)")
+def test_a_helper_whose_call_is_the_only_way_to_a_symbol_no_edge_reaches_is_left_out(make_repo):
+    files = {"pom.xml": pom(), MAIN: CART}
+    files[T + "Helper.java"] = "package com.acme;\nclass Helper { static int via() { return org.springframework.Factory.make().total(); } }\n"
+    files[T + "LimitTest.java"] = f"package com.acme;\n{JUP_IMPORT}class LimitTest {{ @Test void reaches() {{ Helper.via(); }} }}\n"
+    assert reaches(make_repo, files, "Cart.total")
+
+
+# ---- round 2: the cases the first round's tests did not pin (mutations of the review that survived) ---------------------------
+
+
+@needs_parser
+def test_a_record_without_components_has_an_id_and_the_reason_for_one_with_components_is_its_own(make_repo):
+    """cases/ids1: `record RecTest() { @Test void rt() }` runs under Maven and Gradle; the old reason said it is a base class (nothing extends a record)."""
+    text = "package com.acme;\n\nimport org.junit.jupiter.api.*;\n\nrecord XTest() {\n @Test void t() { new Cart().add(1); }\n}\n"
+    graph = graph_of(make_repo({"pom.xml": pom(), MAIN: CART, f"{T}XTest.java": text}))
+    assert graph.test_ids == {"com.acme.XTest.t()": T + "XTest.java::XTest.t"}, reason_of(graph, "com.acme.XTest.t()")
+    graph = graph_of(make_repo({"pom.xml": pom(), MAIN: CART, f"{T}XTest.java": text.replace("XTest()", "XTest(int a)")}))
+    assert graph.test_ids == {} and "a record with components" in reason_of(graph, "com.acme.XTest.t()") and "extend or implement" not in reason_of(graph, "com.acme.XTest.t()")
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "settings,build,part",
+    [
+        ("rootProject.name = 'x'\nincludeBuild('../other')\n", PLATFORM, "includeBuild"),
+        ("rootProject.name = 'x'\npluginManagement { repositories { gradlePluginPortal() } }\n", PLATFORM, "pluginManagement"),
+        ("rootProject.name = 'x'\ndependencyResolutionManagement { }\n", PLATFORM, "dependencyResolutionManagement"),
+        ("rootProject.name = 'x'\n", PLATFORM.replace("id 'java'", "kotlin('jvm') version '2.0.0'"), "kotlin('jvm')"),
+        ("rootProject.name = 'x'\n", PLATFORM.replace("id 'java'", "id 'java'; id 'java-gradle-plugin'"), "java-gradle-plugin"),
+    ],
+)
+def test_an_included_build_a_settings_block_and_a_kotlin_plugin_each_leave_no_id(make_repo, settings, build, part):
+    graph = graph_of(make_repo(gradle(build, settings)))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "field,part",
+    [
+        ("@Rule TemporaryFolder tmp = new TemporaryFolder();", "a @Rule field of XTest is not public and non-static"),
+        ("@Rule public static TemporaryFolder tmp = new TemporaryFolder();", "a @Rule field of XTest is not public and non-static"),
+        ("@ClassRule public TemporaryFolder tmp = new TemporaryFolder();", "a @ClassRule field of XTest is not public and static"),
+    ],
+)
+def test_a_junit4_class_with_a_rule_field_that_is_not_public_has_no_id_because_junit4_fails_the_class(make_repo, field, part):
+    body = f"    {field}\n    @Test public void t() {{ new Cart().add(1); }}"
+    graph = graph_of(make_repo(one_test("import org.junit.*;", body, deps=JUNIT4)))
+    assert graph.test_ids == {} and part in reason_of(graph, "com.acme.XTest.t()"), reason_of(graph, "com.acme.XTest.t()")
+    good = body.replace(field, "@Rule public TemporaryFolder tmp = new TemporaryFolder();")
+    assert list(graph_of(make_repo(one_test("import org.junit.*;", good, deps=JUNIT4))).test_ids) == ["com.acme.XTest.t()"]
