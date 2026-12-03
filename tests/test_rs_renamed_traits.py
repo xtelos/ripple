@@ -1,10 +1,11 @@
 """A trait that a call's scope has in scope under another name, or under none, is still the trait whose impl cargo runs.
 
 `S::g()` reaches an impl of a repo trait only if the trait is in scope where the call is. ripple used to ask "does the trait's OWN name mean the
-trait here" (Index.trait_visible), so `use m::Tr as T2;`, `use m::Tr as _;` and a `pub use m::Tr as T2;` reached by a glob all answered
-TRAIT_NOT_VISIBLE although cargo runs the repo's impl. Index.names_in_scope now asks every name a `use ... as` gives the trait (the lookup of that
-name must mean the trait here), Index.reach_anon follows a `use ... as _` (which names nothing, so nothing shadows it), and both go through the
-same cfg rules as a trait named by its own name (Index.reach_trait: a hop under a `#[cfg]` the call is not also under is no certain way).
+trait here", so `use m::Tr as T2;`, `use m::Tr as _;` and a `pub use m::Tr as T2;` reached by a glob all answered TRAIT_NOT_VISIBLE although cargo
+runs the repo's impl. Index.trait_route now proves one route from the call's scope to the trait, each step certain (see README, "A trait is in scope
+at the call only if there is one route"): by a name the trait has (its own or one a `use ... as` gave it) or by a `use ... as _`. Sections 1 to 4
+are what the route gives for renames and for a glob under a `#[cfg]`; section 5 is what review round 1 showed the search drew without proof, and what
+the proof leaves unresolved though cargo agrees.
 
 Every crate below was built and run with cargo (1.99.1), once with no feature and once with `--features a`; the scratch crates are written by a
 script, not committed. `extblanket` is a foreign crate whose `impl<T> Ext for T` gives `g` the answer `ext-blanket`; the repo's trait `m::Tr` has an
@@ -17,7 +18,7 @@ import pytest
 pytest.importorskip("tree_sitter_rust")
 
 from ripple import rs_indexer as rs  # noqa: E402
-from test_rs_trait_cfg import FEATURES, IN_M, IN_M_OVERRIDE, foreign, refused, result_of  # noqa: E402
+from test_rs_trait_cfg import EXT_CARGO, EXT_LIB, FEATURES, IN_M, IN_M_OVERRIDE, foreign, refused, result_of  # noqa: E402
 
 IMPL_EDGE = "src/lib:m::<S as Tr>::g"
 DEFAULT_EDGE = "src/lib:m::Tr::g"
@@ -138,9 +139,9 @@ def test_a_renamed_trait_under_a_cfg_the_call_is_not_under_is_unresolved(make_re
 
 
 def test_a_gated_glob_of_a_renamed_trait_is_unresolved(make_repo, tmp_path_factory):
-    """c07: the glob is under the cfg, so the lookup refuses the name (as for a trait under its own name, k5): cargo `ext-blanket`, `repo-impl`."""
+    """c07: the glob is under the cfg and nothing else brings the name: cargo `ext-blanket`, `repo-impl`."""
     source = IN_M_OVERRIDE + f"mod r {{ pub use crate::m::Tr as T2; }}\n{A} use r::*;\n{NA} {EXTU}" + GO
-    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE, cargo=foreign(tmp_path_factory))
+    refused(make_repo, source, rs.CFG_UNKNOWN, cargo=foreign(tmp_path_factory))
 
 
 def test_an_anonymous_import_in_a_module_that_is_under_a_cfg_is_unresolved(make_repo, tmp_path_factory):
@@ -226,11 +227,10 @@ def test_a_renamed_trait_of_a_2015_crate_is_unresolved(make_repo, use):
 
 # ---- 4. a conditional glob beside an unconditional way to the same trait
 #
-# The lookup refused a name that a glob under a `#[cfg]` gives, even when what the glob gives is what the name means without it. Now it is not
-# conditional when the globs under no cfg (or, in a block with none, the scope around it) give the same defs. cargo `repo-impl` with and without `a`:
+# A name that a binding under a `#[cfg]` gives is what the name means without it when the bindings that are there whatever the cfg is give the same
+# thing (Index.cres): the globs under no cfg or, in a block with none, the scope around it. cargo `repo-impl` with and without `a`:
 #   g02 `use p1::*; #[cfg(a)] use p2::*;` (both re-export m::Tr). g03 `use m::Tr;` in the module and `#[cfg(a)] use crate::prelude::*;` in the body of
-#   the function (prelude re-exports m::Tr). g04, g10: the same with an unconditional glob in the module. g09: two globs of a renamed trait. g12: the
-#   second glob's module under the cfg too. g01, g11: the shapes that already had the edge (an explicit import beside the glob, a glob of other names).
+#   the function (prelude re-exports m::Tr). g04, g10: the same with an unconditional glob in the module. g09: two globs of a renamed trait. g01, g11: the shapes that already had the edge (an explicit import beside the glob, a glob of other names).
 
 PRE = "mod prelude { pub use crate::m::Tr; }\n"
 GLOB_KEPT = {
@@ -249,10 +249,6 @@ GLOB_KEPT = {
     + "mod p1 { pub use crate::m::Tr; }\nmod p2 { pub struct Other; }\nuse p1::*;\n" + A + " use p2::*;\n" + GO,
     "g12 the second glob's module under the cfg too": IN_M_OVERRIDE
     + "mod p1 { pub use crate::m::Tr; }\n" + A + " mod p2 { pub use crate::m::Tr; }\nuse p1::*;\n" + A + " use p2::*;\n" + GO,
-    # g16: with `a` the glob is of `r` that re-exports the trait; the other `r` (no `a`) has a private import, which a glob does not bring in
-    "g16 the gated glob of twin modules, one with nothing the glob brings": IN_M_OVERRIDE
-    + "mod p1 { pub use crate::m::Tr; }\nuse p1::*;\n" + A + " pub mod r { pub use crate::m::Tr; }\n"
-    + NA + " pub mod r { use crate::m::Tr; }\n" + A + " use r::*;\n" + GO,
     "g08 a gated glob beside an unconditional rename": IN_M_OVERRIDE
     + "mod pre { pub use crate::m::Tr as T2; }\nuse m::Tr as T2;\n" + A + " use pre::*;\n" + GO,
 }
@@ -275,6 +271,11 @@ def test_a_gated_glob_that_brings_the_trait_beside_an_unconditional_way_keeps_th
 #        one name two defs drop it: no trait is in scope with `a` on).
 
 GLOB_OPEN = {
+    # g16: twin modules `r` (cargo `repo-impl` both ways, the glob is under `a` where only the first exists): two explicit `r`, so the glob's module is
+    # not one the proof can name
+    "g16 the gated glob of twin modules, one with nothing the glob brings": IN_M_OVERRIDE
+    + "mod p1 { pub use crate::m::Tr; }\nuse p1::*;\n" + A + " pub mod r { pub use crate::m::Tr; }\n"
+    + NA + " pub mod r { use crate::m::Tr; }\n" + A + " use r::*;\n" + GO,
     "g15 a gated glob that gives the name another repo trait": IN_M_OVERRIDE
     + "mod other { pub trait Tr { fn g() -> &'static str { \"other\" } } }\nmod p2 { pub use crate::other::Tr; }\nmod p1 { pub use crate::m::Tr; }\n"
     + "use p1::*;\n" + A + " use p2::*;\n" + GO,
@@ -288,24 +289,287 @@ GLOB_OPEN = {
 
 @pytest.mark.parametrize("source", list(GLOB_OPEN.values()), ids=list(GLOB_OPEN))
 def test_a_gated_glob_that_may_give_the_name_to_another_trait_stays_unresolved(make_repo, tmp_path_factory, source):
-    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE, cargo=foreign(tmp_path_factory))
-
-
-def test_a_second_gated_glob_that_brings_something_unreadable_keeps_the_name_conditional(make_repo):
-    """Not a crate cargo builds (`missing_crate` is not a dependency): it pins the guard in `_fallback`. `#[cfg(a)] use p2::*;` brings what `use p1::*;`
-    does, and `#[cfg(b)] use p3::*;` brings a name ripple cannot read, which with `b` on may be another meaning of `Tr`: the name stays conditional."""
-    source = (
-        IN_M_OVERRIDE + "mod p1 { pub use crate::m::Tr; }\nmod p2 { pub use crate::m::Tr; }\nmod p3 { pub use missing_crate::Tr; }\n"
-        'use p1::*;\n#[cfg(feature = "a")] use p2::*;\n#[cfg(feature = "b")] use p3::*;\n' + GO
-    )
-    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE)
+    refused(make_repo, source, rs.CFG_UNKNOWN, cargo=foreign(tmp_path_factory))
 
 
 def test_only_a_trait_is_read_through_a_gated_glob_that_brings_what_the_others_do(make_repo):
-    """f01: a function behind `use p1::*;` and `#[cfg(a)] use p2::*;` (both re-export `f::helper`): cargo `repo-helper` both ways. The rule is for
-    a trait, whose every hop reach_trait reads; the other kinds of item keep the answer they had (CFG_UNKNOWN), an edge lost on purpose."""
+    """f01: a function behind `use p1::*;` and `#[cfg(a)] use p2::*;` (both re-export `f::helper`): cargo `repo-helper` both ways. The proof (Index.cres)
+    is of a trait in scope; the lookup that serves every other name is unchanged, so this keeps the answer it had (CFG_UNKNOWN)."""
     source = (
         'mod f { pub fn helper() -> &\'static str { "repo-helper" } }\nmod p1 { pub use crate::f::helper; }\nmod p2 { pub use crate::f::helper; }\n'
         "use p1::*;\n" + A + " use p2::*;\npub fn go() -> &'static str { helper() }\n"
     )
     refused(make_repo, source, rs.CFG_UNKNOWN)
+
+
+# ---- 5. the proof is one route of certain steps (Index.trait_route, cres, cpath, canon), for a trait's own name as much as for an alias
+#
+# Review round 1 of this change found wrong edges in four classes, each a step the search took on faith. Every crate below was built and run with cargo
+# (`ext-blanket` is the foreign trait, `repo-impl` the repo's), the feature off then on. `TW` is two modules each exporting the trait under `Tr`, `T2` and `_`.
+
+TW = (
+    "mod r1 { pub use crate::m::Tr; pub use crate::m::Tr as T2; pub use crate::m::Tr as _; }\n"
+    "mod r2 { pub use extblanket::Ext as Tr; pub use extblanket::Ext as T2; pub use extblanket::Ext as _; }\n"
+)
+ALIAS = f"{A} use r1 as q;\n{NA} use r2 as q;\n"
+
+# a module reached by a name under a cfg, or inside a module under one: cargo `ext-blanket`, `repo-impl` in each
+MODULE_UNDER_CFG = {
+    "e1 use q::Tr as _": IN_M_OVERRIDE + TW + ALIAS + "use q::Tr as _;\n" + GO,
+    "e2 use q::Tr as T9": IN_M_OVERRIDE + TW + ALIAS + "use q::Tr as T9;\n" + GO,
+    "e3 use q::Tr (its own name)": IN_M_OVERRIDE + TW + ALIAS + "use q::Tr;\n" + GO,
+    "e4 use q::* of as _": IN_M_OVERRIDE
+    + f"mod r1 {{ pub use crate::m::Tr as _; }}\nmod r2 {{ pub use extblanket::Ext as _; }}\n{ALIAS}use q::*;\n" + GO,
+    "e5 use q::* of as T2": IN_M_OVERRIDE
+    + f"mod r1 {{ pub use crate::m::Tr as T2; }}\nmod r2 {{ pub use extblanket::Ext as T3; }}\n{ALIAS}use q::*;\n" + GO,
+    "e6 use q::* of the own name": IN_M_OVERRIDE
+    + f"mod r1 {{ pub use crate::m::Tr; }}\nmod r2 {{ pub use extblanket::Ext as T3; }}\n{ALIAS}use q::*;\n" + GO,
+    "u2 a module by two gated pub uses": IN_M_OVERRIDE
+    + "mod r1 { pub mod q { pub use crate::m::Tr as _; } }\nmod r2 { pub mod q { pub use extblanket::Ext as _; } }\n"
+    + f"mod w {{ {A} pub use crate::r1::q; {NA} pub use crate::r2::q; }}\nuse w::q::*;\n" + GO,
+    "k_ancestor as _": IN_M_OVERRIDE
+    + f"{A} mod top {{ pub mod r {{ pub use crate::m::Tr as _; }} }}\n{NA} mod top {{ pub mod r {{ pub use extblanket::Ext as _; }} }}\nuse top::r;\nuse r::*;\n" + GO,
+    "k_ancestor T2": IN_M_OVERRIDE
+    + f"{A} mod top {{ pub mod r {{ pub use crate::m::Tr as T2; }} }}\n{NA} mod top {{ pub mod r {{ pub use extblanket::Ext as T2; }} }}\nuse top::r;\nuse r::T2;\n" + GO,
+    "k_ancestor Tr": IN_M_OVERRIDE
+    + f"{A} mod top {{ pub mod r {{ pub use crate::m::Tr; }} }}\n{NA} mod top {{ pub mod r {{ pub use extblanket::Ext as Tr; }} }}\nuse top::r;\nuse r::Tr;\n" + GO,
+    # l1, l2: a private import and a public one under `a`, behind two globs: the private one is no way, the public one is under the cfg
+    "l1 a private alias beside a gated public one": IN_M_OVERRIDE
+    + f"mod r1 {{ use crate::m::Tr as T2; }}\nmod r2 {{ {A} pub use crate::m::Tr as T2; }}\nuse r1::*;\nuse r2::*;\n{NA} {EXTU}" + GO,
+    "l2 the same by the own name": IN_M_OVERRIDE
+    + f"mod r1 {{ use crate::m::Tr; }}\nmod r2 {{ {A} pub use crate::m::Tr; }}\nuse r1::*;\nuse r2::*;\n{NA} {EXTU}" + GO,
+    # mu: the glob is under the cfg and the module is not (the review's test put both under it)
+    "mu a gated glob of an as _": IN_M_OVERRIDE + f"mod r {{ pub use crate::m::Tr as _; }}\n{A} use r::*;\n{NA} {EXTU}" + GO,
+}
+
+
+@pytest.mark.parametrize("source", list(MODULE_UNDER_CFG.values()), ids=list(MODULE_UNDER_CFG))
+def test_a_trait_reached_through_a_module_under_a_cfg_is_unresolved(make_repo, tmp_path_factory, source):
+    refused(make_repo, source, rs.CFG_UNKNOWN, cargo=foreign(tmp_path_factory))
+
+
+# a name a glob or an import cannot read, or one a private item shadows: cargo `ext-blanket` with the feature off and on, in every one
+def priv(body):
+    return IN_M_OVERRIDE + body + EXTU + GO
+
+
+NOT_READABLE = {
+    # j1..j3: `p` re-exports what `q` has, and `q`'s import is private to `q`; the call is in a child of `q`, whose own glob of `p` brings nothing
+    "j1 an as _ private to q, through pub use q::*": IN_M_OVERRIDE
+    + "pub mod q { use crate::m::Tr as _; pub mod inner { use crate::p::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } } }\n"
+    + "pub mod p { pub use crate::q::*; }\npub use q::inner::go;\n",
+    "j2 an alias private to q": IN_M_OVERRIDE
+    + "pub mod q { use crate::m::Tr as T2; pub mod inner { use crate::p::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } } }\n"
+    + "pub mod p { pub use crate::q::*; }\npub use q::inner::go;\n",
+    "j3 the own name private to q": IN_M_OVERRIDE
+    + "pub mod q { use crate::m::Tr; pub mod inner { use crate::p::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } } }\n"
+    + "pub mod p { pub use crate::q::*; }\npub use q::inner::go;\n",
+    # n5..n7: a private item or import of the name in `pp` shadows what `pp`'s glob brings, so `use pp::*;` brings nothing of that name
+    "n5 a private struct T2 in the module of the glob": priv(
+        "mod p1 { pub use crate::m::Tr as T2; }\nmod pp { pub use crate::p1::*; #[allow(dead_code)] struct T2; }\nuse pp::*;\n"
+    ),
+    "n6 a private import of another trait as T2": priv(
+        "mod other { pub trait Oth { fn zz() {} } }\nmod p1 { pub use crate::m::Tr as T2; }\nmod pp { pub use crate::p1::*; use crate::other::Oth as T2; }\nuse pp::*;\n"
+    ),
+    "n7 a private import of another trait as Tr": priv(
+        "mod other { pub trait Oth { fn zz() {} } }\nmod p1 { pub use crate::m::Tr; }\nmod pp { pub use crate::p1::*; use crate::other::Oth as Tr; }\nuse pp::*;\n"
+    ),
+    # w4: `p` globs `q` privately, so nobody that globs `p` gets `q`'s `as _`
+    "w4 a private glob of a module with a pub as _": priv("mod q { pub use crate::m::Tr as _; }\nmod p { use crate::q::*; }\nuse p::*;\n"),
+    "w3 pub(in path) is not visible outside the path": IN_M_OVERRIDE
+    + "pub mod a1 { pub mod b1 { pub(in crate::a1) use crate::m::Tr as _; } }\npub mod z { use crate::a1::b1::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } }\npub use z::go;\n",
+}
+
+
+INNER = {"j1", "j2", "j3"}
+
+
+@pytest.mark.parametrize("name", list(NOT_READABLE))
+def test_a_trait_behind_a_name_the_call_cannot_read_or_that_is_shadowed_is_unresolved(make_repo, tmp_path_factory, name):
+    caller = "src/lib:q::inner::go" if name[:2] in INNER else "src/lib:z::go" if name.startswith("w3") else "src/lib:go"
+    refused(make_repo, NOT_READABLE[name], rs.TRAIT_NOT_VISIBLE, cargo=foreign(tmp_path_factory), caller=caller)
+
+
+# ---- 5b. a trait written as a path: `<S as Tr>::g()` is as much a route as a call through the scope
+#
+# s3, s4: `o::Oth` (with an impl for S that also gives `g`) imported as `Tr`, then in the body `use crate::p1::*;` (p1 exports `m::Tr` under `a`) and
+# `<S as Tr>::g()`: cargo `oth-impl` with the feature off, `repo-impl` with it on. s1: `m::Tr as Default` beside std's `Default`, `<S as Default>::default()`:
+# `std-impl`, `repo-impl`.
+
+TWO_TRAITS = (
+    'mod m { pub trait Tr { fn g() -> &\'static str { "tr-default" } } impl Tr for super::S { fn g() -> &\'static str { "repo-impl" } } }\n'
+    'mod o { pub trait Oth { fn g() -> &\'static str { "oth-default" } } impl Oth for super::S { fn g() -> &\'static str { "oth-impl" } } }\n'
+    "pub struct S;\n"
+)
+QUALIFIED_OPEN = {
+    "s3 two gated globs in the body": TWO_TRAITS
+    + f"mod p1 {{ {A} pub use crate::m::Tr; }}\nmod p2 {{ pub use crate::m::Tr; }}\nuse o::Oth as Tr;\n"
+    + f"pub fn go() -> &'static str {{ use crate::p1::*; {A} use crate::p2::*; <S as Tr>::g() }}\n",
+    "s4 one glob in the body that exports under a cfg": TWO_TRAITS
+    + f"mod p1 {{ {A} pub use crate::m::Tr; }}\nuse o::Oth as Tr;\npub fn go() -> &'static str {{ use crate::p1::*; <S as Tr>::g() }}\n",
+}
+
+
+@pytest.mark.parametrize("source", list(QUALIFIED_OPEN.values()), ids=list(QUALIFIED_OPEN))
+def test_a_trait_written_as_a_path_through_a_name_under_a_cfg_is_unresolved(make_repo, source):
+    kind, _ = result_of(make_repo, source)
+    assert kind == "unresolved"
+
+
+def test_a_trait_written_as_a_path_that_certainly_names_it_keeps_its_edge(make_repo):
+    """`<S as T2>::g()` after `use m::Tr as T2;` and `<S as Tr>::g()` after `use m::Tr;`: cargo `repo-impl` both ways."""
+    assert result_of(make_repo, IN_M_OVERRIDE + "use m::Tr as T2;\npub fn go() -> &'static str { <S as T2>::g() }\n") == ("edge", IMPL_EDGE)
+    assert result_of(make_repo, IN_M_OVERRIDE + "use m::Tr;\npub fn go() -> &'static str { <S as Tr>::g() }\n") == ("edge", IMPL_EDGE)
+
+
+# ---- 5c. a 2015 crate is read by its own rules, wherever the walk reaches it
+#
+# r1: a 2015 dependency has `pub use m::Tr as _;` in `q`, where in 2015 `m` is the crate root's module and not `q::m`; the app (2021) implements
+# `dep::q::m::Tr` for S and globs `dep::q::*`: cargo `ext-blanket` with the feature off and on. ripple read the path by 2018 rules.
+
+DEP_2015 = {
+    "dep/Cargo.toml": '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2015"\n',
+    "dep/src/lib.rs": 'pub mod m { pub trait Tr { fn other() {} } }\npub mod q { pub use m::Tr as _; pub mod m { pub trait Tr { fn g() -> &\'static str { "qm-default" } } } }\n',
+}
+
+
+def test_an_as_underscore_of_a_2015_dependency_is_unresolved(make_repo, tmp_path_factory):
+    source = (
+        "mod k { impl dep::q::m::Tr for crate::S { fn g() -> &'static str { \"repo-impl\" } } }\npub struct S;\n"
+        "pub mod v { use dep::q::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } }\npub use v::go;\n"
+    )
+    cargo = foreign(tmp_path_factory) + 'dep = { path = "dep" }\n'
+    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE, cargo=cargo, caller="src/lib:v::go", files=DEP_2015)
+
+
+# ---- 5d. a one-segment path, a cycle with a way, and the reason
+
+def test_a_one_segment_alias_of_the_trait_keeps_its_edge_and_gives_no_false_reason(make_repo):
+    """z3, z5: `pub use Tr as T5;` beside the trait (no cfg anywhere), then `use m::T5;` or `use crate::T5;`: cargo `repo-impl` both ways. It used to be
+    refused with the reason CFG_UNKNOWN, which is false of a crate with no cfg."""
+    z3 = (
+        'pub mod m { pub trait Tr { fn g() -> &\'static str { "tr-default" } } impl Tr for super::S { fn g() -> &\'static str { "repo-impl" } } pub use Tr as T5; }\n'
+        "pub struct S;\nuse m::T5;\n" + GO
+    )
+    z5 = (
+        'pub trait Tr { fn g() -> &\'static str { "tr-default" } }\nimpl Tr for S { fn g() -> &\'static str { "repo-impl" } }\npub use Tr as T5;\npub struct S;\n'
+        "pub mod v { use crate::T5; pub fn go() -> &'static str { crate::S::g() } }\npub use v::go;\n"
+    )
+    assert result_of(make_repo, z3) == ("edge", "src/lib:m::<S as Tr>::g")
+    assert result_of(make_repo, z5, caller="src/lib:v::go") == ("edge", "src/lib:<S as Tr>::g")
+
+
+def test_an_as_underscore_in_a_module_of_a_glob_cycle_keeps_its_edge(make_repo):
+    """y_cycle: `p1` and `p2` glob each other and `p1` has `pub use m::Tr as _;`; the call globs `p2`: cargo `repo-impl` both ways. One way is
+    enough for an import that names nothing, whatever else the walk meets."""
+    source = IN_M_OVERRIDE + "mod p1 { pub use crate::p2::*; pub use crate::m::Tr as _; }\nmod p2 { pub use crate::p1::*; }\nuse p2::*;\n" + GO
+    assert result_of(make_repo, source) == ("edge", IMPL_EDGE)
+
+
+# ---- 5e. what the proof does not take on faith, though cargo agrees with the edge
+#
+# Each is a crate cargo builds and runs with `repo-impl` both ways (no wrong edge would be drawn); ripple leaves it unresolved because the one thing that
+# would make it certain is not read: which of two things a name is when two globs give it, what a glob of a crate outside the repo may add, and a
+# name under twin cfgs beside one that is there anyway. A cost, listed so that no change makes it a guess.
+
+AMBIGUOUS = {
+    "n1 two globs of one alias (m::Tr and another trait)": IN_M_OVERRIDE
+    + "mod other { pub trait Oth { fn zz() {} } }\nmod p1 { pub use crate::m::Tr as T2; }\nmod p2 { pub use crate::other::Oth as T2; }\nuse p1::*;\nuse p2::*;\n" + GO,
+    "n3 two globs of the own name, the other first": IN_M_OVERRIDE
+    + "mod other { pub trait Oth { fn zz() {} } }\nmod p1 { pub use crate::m::Tr; }\nmod p2 { pub use crate::other::Oth as Tr; }\nuse p2::*;\nuse p1::*;\n" + GO,
+    # g13: twin cfgs in one module beside a glob that gives the trait anyway
+    "g13 twin gated re-exports beside an unconditional glob": IN_M_OVERRIDE
+    + "mod p1 { pub use crate::m::Tr; }\n" + "mod p2 { " + A + " pub use crate::m::Tr;\n " + NA + " pub use extblanket::Ext as Tr; }\nuse p1::*;\nuse p2::*;\n" + GO,
+    # p7: a module with the import under `a` and a pub glob of a crate outside: with `a` off the glob may be what gives the name
+    "p7 a gated import beside a pub glob of a crate outside": IN_M_OVERRIDE
+    + "mod p1 { pub use crate::m::Tr; }\nmod p2 { " + A + " pub use crate::m::Tr; pub use extblanket::globtr::*; }\nuse p1::*;\nuse p2::*;\n" + GO,
+    "p7 the same by an alias": IN_M_OVERRIDE
+    + "mod p1 { pub use crate::m::Tr as T2; }\nmod p2 { " + A + " pub use crate::m::Tr as T2; pub use extblanket::globtr::*; }\nuse p1::*;\nuse p2::*;\n" + GO,
+    "o1 a glob of a crate outside the repo beside the glob that gives the alias": IN_M_OVERRIDE
+    + "mod r { pub use crate::m::Tr as T2; }\nuse r::*;\nuse extblanket::globtr::*;\n" + GO,
+    "o2 the same by the own name": IN_M_OVERRIDE + "mod r { pub use crate::m::Tr; }\nuse r::*;\nuse extblanket::globtr::*;\n" + GO,
+    "o3 a glob of a crate outside the repo that has none of the names": IN_M_OVERRIDE
+    + "mod r { pub use crate::m::Tr as T9; }\nuse r::*;\nuse extblanket::globempty::*;\n" + GO,
+}
+
+
+@pytest.mark.parametrize("source", list(AMBIGUOUS.values()), ids=list(AMBIGUOUS))
+def test_a_trait_the_proof_cannot_prove_though_cargo_runs_it_is_unresolved(make_repo, tmp_path_factory, source):
+    ext = tmp_path_factory.mktemp("extblanket")
+    (ext / "src").mkdir()
+    (ext / "Cargo.toml").write_text(EXT_CARGO)
+    (ext / "src" / "lib.rs").write_text(EXT_LIB + "pub mod globtr { pub trait Tr { fn zz() {} } pub trait T2 { fn zz() {} } }\npub mod globempty { pub struct Nothing; }\n")
+    cargo = FEATURES + f'[dependencies]\nextblanket = {{ path = "{ext.as_posix()}" }}\n'
+    kind, _ = result_of(make_repo, source, cargo=cargo)
+    assert kind == "unresolved"
+
+
+def test_a_trait_named_in_a_path_is_proven_beside_a_glob_that_cannot_be_read(make_repo, tmp_path_factory):
+    """`Tr::g(&S)` and `<S as Tr>::g(&S)` in a `mod tests { use super::*; use crate::sib::*; }` where `sib` globs a crate outside the repo and `super` has
+    `use crate::m::Tr;` (the shape of icu_provider's tests): cargo `repo-impl` both ways. The name is written in the path, so the program that compiles has
+    no second `Tr` for the glob to give, and the glob that is read gives the trait: an edge. (For a trait only brought into scope, no name is written, and the
+    same unreadable glob leaves the call unresolved: o1 to o3.)"""
+    ext = tmp_path_factory.mktemp("extblanket")
+    (ext / "src").mkdir()
+    (ext / "Cargo.toml").write_text(EXT_CARGO)
+    (ext / "src" / "lib.rs").write_text(EXT_LIB + "pub mod globempty { pub struct Nothing; }\n")
+    cargo = FEATURES + f'[dependencies]\nextblanket = {{ path = "{ext.as_posix()}" }}\n'
+    two = (
+        'mod m { pub trait Tr { fn g(&self) -> &\'static str { "tr-default" } } impl Tr for super::S { fn g(&self) -> &\'static str { "repo-impl" } } }\n'
+        "pub struct S;\npub mod sib { pub use extblanket::globempty::*; }\n"
+    )
+    body = "pub mod outer { use crate::m::Tr; pub mod tests { use super::*; use crate::sib::*; pub fn go() -> &'static str { struct Z; %s } } }\npub use outer::tests::go;\n"
+    for call in ("Tr::g(&crate::S)", "<crate::S as Tr>::g(&crate::S)"):
+        kind, _ = result_of(make_repo, two + body % call, cargo=cargo, caller="src/lib:outer::tests::go")
+        assert kind == "edge", call
+
+
+def test_a_module_and_an_imported_function_of_one_name_leave_the_module_on_the_path(make_repo):
+    """combine's shape: `pub mod parser` and `use crate::parser::function::parser;` (a function: the value namespace) in one module, then
+    `use crate::parser::Tr;`. The import brings nothing into the type namespace (an item of the name is there: E0255 otherwise), so the path of the
+    other import goes through the module: cargo `repo-impl` both ways. Reading the function's import as a second meaning of `parser` made the
+    walk meet itself and refuse the call."""
+    source = (
+        "pub mod parser { pub trait Tr { fn g() -> &'static str { \"tr-default\" } } impl Tr for super::S { fn g() -> &'static str { \"repo-impl\" } } "
+        "pub mod function { pub fn parser() {} } }\npub struct S;\nuse crate::parser::function::parser;\nuse crate::parser::Tr;\n" + GO + "pub fn other() { parser(); }\n"
+    )
+    assert result_of(make_repo, source) == ("edge", "src/lib:parser::<S as Tr>::g")
+
+
+def test_a_private_glob_does_not_bring_an_alias_to_the_modules_that_glob_it(make_repo, tmp_path_factory):
+    """`mod p { use crate::q::*; }` is private to `p`: `use p::*;` brings nothing, so the trait is not in scope under `T2`: cargo `ext-blanket` both ways."""
+    source = priv("mod q { pub use crate::m::Tr as T2; }\nmod p { use crate::q::*; }\nuse p::*;\n")
+    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE, cargo=foreign(tmp_path_factory))
+
+
+def test_a_trait_written_as_a_path_to_its_functions_is_a_route_too(make_repo, tmp_path_factory):
+    """`Tr::g(&S)` where `Tr` is `o::Oth` imported as `Tr` and, in the body, `use crate::p1::*;` brings `m::Tr` under `a` (both traits have an impl for S):
+    cargo `oth-impl` with the feature off, `repo-impl` with it on, so the name does not certainly mean `m::Tr`. The unconditional alias is an edge."""
+    two = (
+        'mod m { pub trait Tr { fn g(&self) -> &\'static str { "tr-default" } } impl Tr for super::S { fn g(&self) -> &\'static str { "repo-impl" } } }\n'
+        'mod o { pub trait Oth { fn g(&self) -> &\'static str { "oth-default" } } impl Oth for super::S { fn g(&self) -> &\'static str { "oth-impl" } } }\n'
+        "pub struct S;\n"
+    )
+    gated = two + f"mod p1 {{ {A} pub use crate::m::Tr; }}\nuse o::Oth as Tr;\npub fn go() -> &'static str {{ use crate::p1::*; Tr::g(&S) }}\n"
+    plain = two + "use m::Tr as T2;\npub fn go() -> &'static str { T2::g(&S) }\n"
+    kind, _ = result_of(make_repo, gated)
+    assert kind == "unresolved"
+    assert result_of(make_repo, plain) == ("edge", "src/lib:m::Tr::g")
+
+
+def test_a_2015_dependency_that_renames_a_trait_is_unresolved(make_repo, tmp_path_factory):
+    """r3: the same dependency with `pub use m::Tr as T2;` (no `_`): cargo `ext-blanket` both ways."""
+    files = dict(DEP_2015)
+    files["dep/src/lib.rs"] = files["dep/src/lib.rs"].replace("pub use m::Tr as _;", "pub use m::Tr as T2;")
+    source = (
+        "mod k { impl dep::q::m::Tr for crate::S { fn g() -> &'static str { \"repo-impl\" } } }\npub struct S;\n"
+        "pub mod v { use dep::q::*; use extblanket::Ext; pub fn go() -> &'static str { crate::S::g() } }\npub use v::go;\n"
+    )
+    cargo = foreign(tmp_path_factory) + 'dep = { path = "dep" }\n'
+    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE, cargo=cargo, caller="src/lib:v::go", files=files)
+
+
+def test_a_trait_behind_a_name_the_call_cannot_read_is_not_said_to_be_under_a_cfg(make_repo):
+    """The reason for a private way is the one about scope, not the cfg one."""
+    kind, got = result_of(make_repo, priv("mod q { pub use crate::m::Tr as _; }\nmod p { use crate::q::*; }\nuse p::*;\n"))
+    assert (kind, got) == ("unresolved", rs.TRAIT_NOT_VISIBLE)

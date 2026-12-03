@@ -1039,36 +1039,29 @@ is never an edge (`CFG_UNKNOWN`). Where the impl is off the call finds another g
 An impl with no cfg, and one the call shares its cfg with, keep the edge. The same holds for the trait's own default method that the impl does not
 override: a `#[cfg(feature = "a")]` on `fn g` in the trait, called as `S::g()` where the impl writes no `g`, is no edge (cargo: `ext-blanket` with `a` off,
 the default with it on), and is one for a call under the same cfg or an identical predicate. A conditional trait (`#[cfg] trait Tr`) is no separate path: its
-impl is conditional too, and the impl's cfg refuses the call. A trait is certainly in scope at the call only if some way to it has no hop the call can
-exist without (`Index.reach_trait`): the ways are the name's own imports in the nearest scope that has a type of that name, else its globs, else the scope
-around a block, and each hop is an import (its own `#[cfg]`, then the name in the module its path goes to, recursively, so a `pub use` re-export in
-another module is read), or a glob (then the name in its module; a glob under a `#[cfg]` is a hop the call must be under too, and is refused by the lookup
-unless it only brings in what the globs under no `#[cfg]` do, below). The name is any a `use ... as` gave the trait, not only its own (below). A hop under a `#[cfg]` is certain only if the
-call is under the same attribute or an identical predicate. A trait that is not certainly in scope is no edge (`CFG_UNKNOWN`; the lookup of the name reads a
-conditional import as the trait, which says what the name means, not that the trait is in scope). Compiled and run: `#[cfg(feature = "a")] use m::Tr;`
-with `S::g()` runs `Tr::g` with `a` on and the foreign `Ext::g` with it off, and so do the same re-export in a prelude behind an unconditional `use
-prelude::*;` and an unconditional `use r::Tr;` of a module that re-exports `Tr` under `a` and `Ext as Tr` under `not(a)`. A value item of the trait's name
-(`fn Tr() {}` in the calling function) is not a hop: the search goes on to the scope around it. Kept edges: an unconditional `use` or glob, however many
-unconditional re-exports it goes through; a conditional hop the call is under too; one whole way that is unconditional (two globs, or an explicit `use`
-beside a glob); the trait an enclosing impl writes. Every module a path goes through is a hop too (`Index.module_hop`, each prefix of the path): one
-under a `#[cfg]` that the call is not also under is not certain, so twin modules (`#[cfg(a)] mod r` with `#[cfg(not(a))] mod r`, also by `#[path]`
-files, also nested in a conditional module) make `use r::*;` and `use r::Tr;` refused (cargo: the foreign trait runs with `a` off), and so does a single
-conditional module (an edge lost where no build without it is a program). What is
-not read: the visibility of a re-export, and the cfg of an ancestor of a module that the path does not name.
-A trait in scope under another name is the same trait (`Index.names_in_scope`, `Index.trait_names`): `use m::Tr as T2;`, `pub use m::Tr as T2;` in a module
-a glob goes to, a chain of renames, and the same in the body of the calling function. Every name a `use ... as` of the repo gives to what goes by the
-trait's own name (or by one such name) is asked, and counts only where the lookup of it at the call means the trait, so a local item of that name, another
-module's `T2`, an import of another trait by it, or one in a module the call is not in leave the call unresolved (`TRAIT_NOT_VISIBLE`). `use m::Tr as _;`
-names nothing, so nothing shadows it and no lookup finds it (`Index.reach_anon`): it counts in the scope of the call, in the scopes around a block, and
-through a glob of a module that exports it (`pub use m::Tr as _;`, `pub(crate)` for a glob of the same crate; a private one is not brought in by a glob),
-under the same cfg rules as a name (a hop under a `#[cfg]` the call is not under makes the call `CFG_UNKNOWN`). Compiled and run: with `m::Tr` and `impl Tr for S`
-called as `S::g()`, `use m::Tr as T2;`, `use m::Tr as _;`, and both of those as `pub use` in a module behind `use r::*;` run the repo's impl with the feature
-off and on; under `#[cfg(feature = "a")]` beside `use extblanket::Ext;` under `not(feature = "a")` the foreign `Ext::g` runs with it off, so there is no edge.
-A rename in a 2015 crate stays unresolved (`EDITION`). A glob under a `#[cfg]`
-that brings in only what the globs under no `#[cfg]` bring in (`use p1::*; #[cfg(a)] use p2::*;` where both re-export `m::Tr`, or a block's `#[cfg(a)] use
-prelude::*;` beside an unconditional `use m::Tr;` around it) no longer makes the name conditional, for a trait (`Index.same_without_cfg`): cargo runs the same
-function with the feature off and on. A gated glob that may give the name to another trait (`prelude` re-exporting a foreign trait as `Tr`), or one that is
-the only way (`#[cfg(a)] use prelude::*;` beside `use extblanket::Ext;` under `not(a)`), stays refused. CACHE_FORMAT -60.
+impl is conditional too, and the impl's cfg refuses the call.
+A trait is in scope at the call only if there is one route to it of certain steps (`Index.trait_route`, which reads `cres`, `cpath` and `canon`), and
+that is a proof, not a search for any way that says yes. The route starts at the scope of the call (its block, the blocks around it, its module) and goes by a
+name the trait has (its own, or one a `use ... as` of the repo gave it, `trait_names`) that certainly means the trait there, or by a `use ... as _` of it
+(which names nothing, so nothing shadows it: any one certain way is enough, in the call's scopes or in a module a glob of them goes to). Every step is certain
+or the answer is unresolved with its reason: the item or import of the name, or the glob, is under no `#[cfg]` that the call is not under (the same attribute,
+or an identical plain predicate), and so is every `mod` on the path and each of that module's ancestors; the name is one the module that writes the step can
+read (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`), and each glob on the way can read it from its own module, which a private import behind a `pub use
+q::*;` cannot; each prefix names exactly one module; an item or import of the name in a module on the route, a private one too, ends the search there (it
+shadows that module's globs); two globs that give the name two things, or twin items of one name, are no binding; a glob of a crate outside the repo, or of an
+enum, may bring the name and is unsure; a 2015 crate on the route is unsure (its `use` paths are read by other rules); a cycle of globs or imports is unsure
+(what is in one is unsure from every start, so the walk is kept per scope and name and is linear in the size of the glob graph). A binding that exists only under
+a `#[cfg]` changes nothing when it is what the name means without it (`use m::Tr;` beside a block's `#[cfg(a)] use crate::m::Tr;`, or `use p1::*;` beside
+`#[cfg(a)] use p2::*;` where both re-export `m::Tr`); with nothing else giving the name it is a name that exists only under the cfg, and the call is
+`CFG_UNKNOWN` unless it is under that cfg too. The same proof decides a trait written as a path (`<S as p::Tr>::f()`, `Tr::f(..)`: `trait_path_route`), which the
+lookup alone read through a conditional glob, a private name or a module under a `#[cfg]`. Compiled and run, with `m::Tr` and `impl Tr for S` called as
+`S::g()`: `use m::Tr as T2;`, `use m::Tr as _;`, a `pub use` of either in a module behind `use r::*;`, and a chain of renames run the repo's impl with the feature
+off and on and are edges; under `#[cfg(feature = "a")]` beside `use extblanket::Ext;` under `not(feature = "a")` the foreign `Ext::g` runs with it off, and so
+do a module alias under twin cfgs (`#[cfg(a)] use r1 as q; #[cfg(not(a))] use r2 as q; use q::Tr;`), twin modules above the one that holds the import, a
+private `use` behind two globs, and a gated glob of the only way, none of which is an edge. A local item of an alias's name leaves the call unresolved
+(`TRAIT_NOT_VISIBLE`): the name means the item there. Edges the walk gives up that cargo agrees with (costs, each pinned in tests/test_rs_renamed_traits.py): a
+glob cycle beside the glob that gives the trait, two globs that give one name two things (one of them the trait), a glob of a crate outside the repo beside the one that gives
+it, twin gated re-exports beside an unconditional glob, and a gated glob of twin modules. CACHE_FORMAT -60.
 An impl whose header the parser could not read whole is read as unknown everywhere (`IMPL_HEADER_UNREAD`): `impl<u8> W<[u8; 2]>` declares a parameter named
 `u8`, which tree-sitter parses as an error with no generics, so ripple read `u8` as the primitive and `W::<[u16; 2]>::f()` got an edge to a trait impl where
 the inherent function runs. As a candidate, such an impl is compared with no type arguments; in its own body every path call is refused (`Self::f()`, a type
