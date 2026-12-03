@@ -696,3 +696,236 @@ def test_a_type_only_import_of_a_name_the_file_declares_as_a_var_is_not_marked(m
     files = {"x.ts": "export function go() {}\n", "main.ts": "import type { go } from './x';\nvar go = () => {};\ngo(); // CALL\n"}
     edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 3)
     assert "holds no value" not in reasons and "bound more than one way" in reasons, (edges, reasons)
+
+
+# ---- review round 2: a name a type-only import binds in a `.cjs` file, a local type exported beside `export *`, a type mark beside a value,
+# the reason of an annotation read as a type, and what the error guard does
+
+CJS_ANN = {  # label: (the type-only import, the global's name, the method the call asks for): the tools run the repo's class (esbuild's tsx loader)
+    "import type { URL }": ("import type { URL } from './t.mjs';\nimport { mk } from './t.mjs';\n", "URL", "toString"),
+    "import { type URL }": ("import { type URL, mk } from './t.mjs';\n", "URL", "toString"),
+    "import { type Map }": ("import { type Map, mk } from './t.mjs';\n", "Map", "get"),
+}
+
+
+@pytest.mark.parametrize("label", sorted(CJS_ANN))
+def test_a_cjs_annotation_of_a_type_only_import_named_like_a_global_is_not_the_global(tmp_path, make_repo, label):
+    """Node rejects the `import` and esbuild runs the repo's class, so the decided answer is unresolved: the annotation `a: URL` is no `URL`
+    of the platform either, and nothing is counted outside the repo."""
+    imp, name, method = CJS_ANN[label]
+    t = f"export class {name} {{ {method}() {{ return 'REPO {method}'; }} }}\nexport const mk = () => new {name}();\n"
+    body = f"function h(a: {name}) {{ return a.{method}('x'); }}"
+    assert bundle_prints(tmp_path, {"main.cjs": imp + body + "\nconsole.log(h(mk()));\n", "t.mjs": t}, "main.cjs", "--loader:.cjs=tsx") == ["REPO", method]
+    graph = graph_of(make_repo({"main.cjs": imp + body + " // CALL\nh(mk());\n", "t.mjs": t}), "js")
+    edges, reasons = answer_at(graph, "main.cjs", imp.count("\n") + 1)
+    assert not edges and "cannot resolve" in reasons, (edges, reasons)
+    assert graph.external_calls == 0, graph.external_reasons
+
+
+O_CLASS = "export class T { m() { console.log('o:T.m'); } x() {} }\n"
+
+
+def barrel_files(barrel, main, **extra):
+    return {"main.ts": main, "barrel.ts": barrel + "export * from './o';\n", "o.ts": O_CLASS, **extra}
+
+
+TYPE_USE = "import { T } from './barrel';\nexport function g(a: T) { a.m(); } // CALL\ng({ m() { console.log('REPO literal'); } });\n"
+NOT_O = (  # tsc checks that the barrel's T and o's T are two types: the assignment compiles only when they differ
+    "import { T } from './barrel';\nimport { T as O } from './o';\n"
+    "type Eq<A, B> = (<X>() => X extends A ? 1 : 2) extends (<X>() => X extends B ? 1 : 2) ? true : false;\nexport const no: Eq<T, O> = false;\n"
+)
+LOCAL_TYPES = {  # label: the barrel, which beside `export * from './o'` (a class T) exports a T of its own, so the star never supplies it
+    "interface, export type { T }": "interface T { m(): void }\nexport type { T };\n",
+    "type alias, export type { T }": "type T = { m(): void };\nexport type { T };\n",
+    "interface, export { type T }": "interface T { m(): void }\nexport { type T };\n",
+    "interface, export { T }": "interface T { m(): void }\nexport { T };\n",
+    "export interface": "export interface T { m(): void }\n",
+    "export type alias": "export type T = { m(): void };\n",
+    "interface, renamed": "interface T0 { m(): void }\nexport type { T0 as T };\n",
+    "declare class, export type { T }": "declare class T { m(): void }\nexport type { T };\n",
+    "export declare class": "export declare class T { m(): void }\n",
+}
+CLASS_TYPES = {  # label: a class of the barrel's own, exported as a type or as a value: the type is the barrel's class, never o's
+    "class, export { T }": "class T { m() { console.log('barrel:T.m'); } }\nexport { T };\n",
+    "class, export type { T }": "class T { m() { console.log('barrel:T.m'); } }\nexport type { T };\n",
+    "class, export { type T0 as T }": "class T0 { m() { console.log('barrel:T.m'); } }\nexport { type T0 as T };\n",
+    "export class": "export class T { m() { console.log('barrel:T.m'); } }\n",
+}
+
+
+@pytest.mark.parametrize("label", sorted(LOCAL_TYPES) + sorted(CLASS_TYPES))
+def test_a_type_the_module_exports_itself_stops_an_export_star_from_supplying_the_name(tmp_path, make_repo, label):
+    """tsc: an explicit export beats `export *`, so `g(a: T)` is the barrel's `T`, and never o's class (the equality check compiles only so). An
+    interface or an alias gives no edge (ripple does not follow them); a class of the barrel's own gives its own method."""
+    local = label in LOCAL_TYPES
+    files = barrel_files(LOCAL_TYPES[label] if local else CLASS_TYPES[label], TYPE_USE, **{"chk.ts": NOT_O})
+    assert tsc_status(tmp_path, files, "main.ts", "chk.ts") == 0
+    assert bundle_prints(tmp_path, files, "main.ts") == ["REPO", "literal"]
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert edges == (set() if local else {"barrel:T0.m" if "T0" in CLASS_TYPES[label] else "barrel:T.m"}), (edges, reasons)
+
+
+O_VALUE = "export class T { static s() { console.log('o:T.s'); } }\n"
+STAR_VALUE_USE = "import { T } from './barrel';\nT.s(); // CALL\n"
+NS_S = "namespace T { export function s() { console.log('barrel:T.s'); } }\n"
+LOCAL_VALUES = {  # label: an enum or a namespace of the barrel's own beside `export *`: the barrel's T runs, never o's
+    "export namespace": "export " + NS_S,
+    "export enum merged with a namespace": "export enum T { A }\nexport " + NS_S,
+    "enum and namespace, export { T }": "enum T { A }\n" + NS_S + "export { T };\n",
+}
+
+
+@pytest.mark.parametrize("label", sorted(LOCAL_VALUES))
+def test_an_enum_or_a_namespace_the_module_exports_stops_an_export_star_from_supplying_the_name(tmp_path, make_repo, label):
+    files = barrel_files(LOCAL_VALUES[label], STAR_VALUE_USE)
+    files["o.ts"] = O_VALUE
+    assert tsc_status(tmp_path, files, "main.ts") == 0
+    assert bundle_prints(tmp_path, files, "main.ts") == ["barrel:T.s"]
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert not any(edge.startswith("o:") for edge in edges), (edges, reasons)
+
+
+TYPE_AND_VALUE = {  # label: (b.ts, the callee ripple draws): a type mark beside a value of the same name. tsc rejects each of these (TS2323, TS2300), so
+    # esbuild's run is the tool: it erases the type statement and runs the value
+    "function after export type from": ("export type { I } from './i';\nexport function I() { console.log('REPO I'); }\n", "b:I"),
+    "function before export type from": ("export function I() { console.log('REPO I'); }\nexport type { I } from './i';\n", "b:I"),
+    "export from after export type from": ("export type { I } from './i';\nexport { I } from './v';\n", "v:I"),
+    "export type from after export from": ("export { I } from './v';\nexport type { I } from './i';\n", "v:I"),
+    "export type of a local after export from": ("import type { I as II } from './i';\nexport { I } from './v';\nexport type { II as I };\n", "v:I"),
+    "export type of a local before export from": ("import type { I as II } from './i';\nexport type { II as I };\nexport { I } from './v';\n", "v:I"),
+}
+
+
+@pytest.mark.parametrize("label", sorted(TYPE_AND_VALUE))
+def test_a_name_exported_as_a_type_and_as_a_value_is_the_value(tmp_path, make_repo, label):
+    b, callee = TYPE_AND_VALUE[label]
+    files = {
+        "i.ts": "export interface I { m(): void }\n",
+        "v.ts": "export function I() { console.log('REPO I'); }\n",
+        "b.ts": b,
+        "main.ts": "import { I } from './b';\nI(); // CALL\n",
+    }
+    assert bundle_prints(tmp_path, files, "main.ts") == ["REPO", "I"]
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert edges == {callee} and "type only" not in reasons, (edges, reasons)
+
+
+OTHER = "function other() { console.log('REPO other'); }\nfunction type() { console.log('REPO type'); }\n"
+U = "export function type() { console.log('REPO type'); }\nexport function other() { console.log('REPO other'); }\n"
+TYPE_NAMED = {  # label: (extension, b, main's import, the calls main makes and what each runs): `type` is a name like another here, the program is valid
+    "{ type, other }": ("js", OTHER + "export { type, other };\n", "{ type, other }", [("type", "b:type"), ("other", "b:other")]),
+    "{ other, type }": ("js", OTHER + "export { other, type };\n", "{ type, other }", [("type", "b:type"), ("other", "b:other")]),
+    "{ type, other } in TypeScript": ("ts", OTHER + "export { type, other };\n", "{ type, other }", [("type", "b:type"), ("other", "b:other")]),
+    "{ type, other } from": ("js", "export { type, other } from './u';\n", "{ type, other }", [("type", "u:type"), ("other", "u:other")]),
+    "{ type }": ("js", OTHER + "export { type };\n", "{ type }", [("type", "b:type")]),
+    "{ type as go }": ("js", OTHER + "export { type as go };\n", "{ go }", [("go", "b:type")]),
+    "{ type as default }": ("js", OTHER + "export { type as default };\n", "go", [("go", "b:type")]),
+    "{ type, type as go }": ("js", OTHER + "export { type, type as go };\n", "{ type, go }", [("type", "b:type"), ("go", "b:type")]),
+    "{ type as go, other }": ("js", OTHER + "export { type as go, other };\n", "{ go, other }", [("go", "b:type"), ("other", "b:other")]),
+}
+
+
+@pytest.mark.parametrize("label", sorted(TYPE_NAMED))
+def test_a_variable_named_type_in_an_export_list_is_a_name_and_marks_nothing_beside_it(tmp_path, make_repo, label):
+    ext, b, imp, calls = TYPE_NAMED[label]
+    entry = f"main.{ext}"
+    main = f"import {imp} from './b';\n" + "".join(f"{name}(); // CALL\n" for name, _ in calls)
+    files = {f"b.{ext}": b, entry: main, "u.js": U}
+    if ext == "ts":
+        assert tsc_status(tmp_path, files, entry) == 0
+    printed = bundle_prints(tmp_path, files, entry)
+    assert printed == [w for _, callee in calls for w in ("REPO", callee.split(":")[1])], printed
+    graph = graph_of(make_repo(files), ext)
+    for line, (name, callee) in enumerate(calls, 2):
+        edges, reasons = answer_at(graph, entry, line)
+        assert edges == {callee} and "type only" not in reasons and "not exported" not in reasons, (name, edges, reasons)
+
+
+def test_a_specifier_marked_type_in_a_clean_list_is_still_a_type(make_repo):
+    """The reading above is for a damaged specifier only: `export { type T }` in a list the grammar reads well stays a type export."""
+    files = {
+        "t.ts": "export function T() {}\n",
+        "b.ts": "import { T } from './t';\nexport { type T, T as V };\n",
+        "main.ts": "import { T, V } from './b';\nT(); // CALL\nV(); // CALL\n",
+    }
+    graph = graph_of(make_repo(files), "ts")
+    assert not answer_at(graph, "main.ts", 2)[0] and "type only" in answer_at(graph, "main.ts", 2)[1]
+    assert answer_at(graph, "main.ts", 3)[0] == {"t:T"}
+
+
+def test_a_type_only_export_is_the_reason_given_where_nothing_else_is_exported_under_the_name(make_repo):
+    files = {
+        "i.ts": "export interface I { m(): void }\n",
+        "b.ts": "export type { I } from './i';\n",
+        "main.ts": "import { I } from './b';\nI(); // CALL\n",
+    }
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert not edges and "exported by b as a type only" in reasons, (edges, reasons)
+
+
+# the reason of an annotation is read in the position of a type, as the answer is
+
+def test_an_annotation_of_a_type_re_exported_from_a_package_says_it_is_from_outside_the_repo(make_repo):
+    files = {
+        "b.ts": "import type { Stats } from 'fs';\nexport { Stats };\n",
+        "main.ts": "import { Stats } from './b';\nexport function g(a: Stats) { a.isFile(); } // CALL\n",
+    }
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert not edges and "from outside the repo that ripple cannot prove is a class" in reasons, (edges, reasons)
+
+
+def test_an_annotation_that_two_stars_disagree_on_is_not_called_a_non_class(make_repo):
+    files = {
+        "t.ts": "export class T { m() {} }\n",
+        "o.ts": "export class T { m() {} }\n",
+        "b1.ts": "export type { T } from './t';\n",
+        "b.ts": "export * from './b1';\nexport * from './o';\n",
+        "main.ts": "import { T } from './b';\nexport function g(a: T) { a.m(); } // CALL\n",
+    }
+    edges, reasons = answer_at(graph_of(make_repo(files), "ts"), "main.ts", 2)
+    assert not edges and "not a class" not in reasons and "cannot resolve" in reasons, (edges, reasons)
+
+
+# what the error guard does: the import is read as written where a node around it holds a syntax error, and an error in its own statement decides nothing
+
+BROKEN_CJS = {  # label: the entry: no tool runs it (esbuild stops on each), and Node rejects `import` in a `.cjs` file anyway
+    "import { go = }": "import { go = } from './t.mjs';\ngo(); // CALL\n",
+    "import go with ;": "import go from './t.mjs' with ;\ngo(); // CALL\n",
+}
+
+
+@pytest.mark.parametrize("label", sorted(BROKEN_CJS))
+def test_a_broken_import_statement_in_a_cjs_file_is_unresolved_like_any_import_there(tmp_path, make_repo, label):
+    files = {"main.cjs": BROKEN_CJS[label], "t.mjs": "export function go() {}\nexport default go;\n"}
+    assert bundle_prints(tmp_path, files, "main.cjs", "--loader:.cjs=tsx") == "REFUSED"
+    graph = graph_of(make_repo(files), "js")
+    assert graph.parse_errors
+    edges, reasons = answer_at(graph, "main.cjs", 2)
+    assert not edges and "rejects it" in reasons, (edges, reasons)
+
+
+NESTED_BROKEN = {  # label: (the entry, the call line, whether the import is read as written)
+    "error after the import, in the same function": ("function g() {\n  import { go } from './t';\n  go(); // CALL\n  const x = = 3;\n}\n", 3, True),
+    "error before the import, in the same function": ("function g() {\n  const x = = 3;\n  import { go } from './t';\n  go(); // CALL\n}\n", 4, True),
+    "error after the function": ("function g() {\n  import { go } from './t';\n  go(); // CALL\n}\nconst x = = 3;\n", 3, False),
+    "error before the function": ("const x = = 3;\nfunction g() {\n  import { go } from './t';\n  go(); // CALL\n}\n", 4, False),
+}
+
+
+@pytest.mark.parametrize("label", sorted(NESTED_BROKEN))
+def test_the_guard_reads_a_nested_import_as_written_where_the_function_around_it_holds_an_error(tmp_path, make_repo, label):
+    """What the README says, exactly: any node around the import that holds a syntax error anywhere inside it, before or after the import. An error
+    beside the function (after or before it) does not. No tool runs any of these files (esbuild stops on each).
+
+    KNOWN-WRONG for the two `True` rows: the file is not run by anything and the import is where every tool refuses it, so the edge is a guess; it is
+    kept on purpose, so that a valid file the grammar damages keeps its edges (the delphi tests with `orig<typeof import('./x')>()` are such files)."""
+    source, line, read = NESTED_BROKEN[label]
+    files = {"main.ts": source, "t.ts": "export function go() {}\n"}
+    assert bundle_prints(tmp_path, files, "main.ts") == "REFUSED"
+    graph = graph_of(make_repo(files), "ts")
+    assert graph.parse_errors
+    edges, reasons = answer_at(graph, "main.ts", line)
+    if read:
+        assert edges == {"t:go"}, (edges, reasons)
+    else:
+        assert not edges and "rejects it" in reasons, (edges, reasons)

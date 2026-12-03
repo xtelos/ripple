@@ -108,6 +108,9 @@ STATIC_AND_INSTANCE = "the receiver is a name that a static and an instance memb
 TYPE_DECLARED = "the receiver is named like an interface, type, enum or namespace declared here, which ripple does not follow"
 BLOCK_FUNCTION = "the receiver is named like a function declared in a block, which in code that is not strict is a variable of the function around it too"
 TYPE_ONLY_IMPORT = "the receiver is named like a name imported with `import type`, which is erased and holds no value at run time"
+DECLARED_NOT_FOLLOWED = (
+    "the receiver is named like a name declared here with `declare` or as an alias (`import x = N.M`), which ripple does not follow"
+)
 REJECTED_IMPORT = (
     "the receiver is named like a name that an `import` binds where the language rejects it (an ESM `import` is valid only at the top level of "
     "a file, and Node's CommonJS loader rejects it in a `.cjs` file), so no call through it is known to run the imported function"
@@ -695,8 +698,9 @@ class FileBuilder:
         self.runtime = self._runtime_problem(root)  # why this file's JSX is not React's, "" when it is
         self.titles: list[str] = []  # the describe() titles whose callbacks are being read
         self.rebinds_this = 0  # inside a function expression, which has a `this` of its own
-        self.exports: list[tuple[str, str]] = []  # (exported name, local name), settled when the file is read
-        self.type_exported: set[str] = set()  # the names exported with `export type` or `{ type T }`: a type, never a value
+        self.exports: list[tuple[str, str, bool]] = []  # (exported name, local name, whether it is exported as a type), settled when the file is read
+        self.type_exported: set[str] = set()  # the names re-exported from another file with `export type` or `{ type T }`: a type, never a value
+        self.value_exported: set[str] = set()  # the names re-exported from another file as values (`export { a } from`, `export * as ns from`)
         self.not_known: dict[str, str] = {}  # specifier -> why an import of it is not known to be a package or a file
         self._methods: dict = {}
         self.frames: list[_Frame] = []  # the names each enclosing block or function declares (see _push)
@@ -718,14 +722,49 @@ class FileBuilder:
         for name in self._redeclared(named(root)):  # the file's own names have no frame: see _pop for a block's and a function's
             self.module.names[name] = Binding("var", evidence=[unknown_ref(REDECLARED)])
         self._bind_top_values(named(root))
-        type_exports = set(self.type_exported)
-        for exported, local in self.exports:
+        self._settle_exports(root)
+
+    def _settle_exports(self, root) -> None:
+        """Put the file's own export list (`export { a, b as c }`, `export function f`, `export default x`) into `module.exports`. A name that is
+        exported as a type (`export type { T }`, `export { type T }`, `export { T }` of an `import type`, of an interface or of a type alias) is kept
+        for a type position and is no value: a call of it is unresolved. Either way the module exports the name, so an `export *` of the module does not
+        supply it (TypeScript: an explicit export beats a star), whatever it declares it as (a class, an interface, a type alias, an enum, a namespace,
+        anything after `declare`). Where the module also exports a value of that name, the type statement neither replaces it nor marks the name."""
+        declared = self._declared_anywhere(root)
+        settled: list[tuple[str, object, bool]] = []
+        for exported, local, marked in self.exports:
             if local in self.module.names:
-                self.module.exports[exported] = self.module.names[local]
-                if local in self.type_only:  # `export { T }` of a type-only import: a type, which a type position reads and a value does not
-                    type_exports.add(exported)
+                binding, is_type = self.module.names[local], marked or local in self.type_only
+            elif local in declared:  # no value is bound for it: an interface, a type alias, a namespace of types, or a name after `declare`
+                types_only = declared[local]
+                binding = Binding("var", evidence=[unknown_ref(TYPE_DECLARED if types_only else DECLARED_NOT_FOLLOWED)])
+                is_type = types_only or marked
+            else:
+                continue
+            if not is_type:
+                self.value_exported.add(exported)
+            settled.append((exported, binding, is_type))
+        type_exports = set(self.type_exported)
+        for exported, binding, is_type in settled:
+            if is_type and exported in self.value_exported:
+                continue
+            self.module.exports[exported] = binding
+            if is_type:
+                type_exports.add(exported)
+        type_exports -= self.value_exported
         if type_exports:
             self.module.type_exports = type_exports & set(self.module.exports)
+
+    def _declared_anywhere(self, root) -> dict[str, bool]:
+        """The names the file declares at its top level in any form, each with whether it exists in the types only (an interface, a type alias,
+        a namespace that holds types only: `_erased`): what `export { T }` can name where `module.names` holds no value of it. `declare` and
+        `import x = N.M` are in it too, and they are not types only."""
+        found: dict[str, bool] = {}
+        for node, ambient in map(declaration_of, named(root)):
+            if STATEMENT_KINDS.get(node.type) in ("block", "block function", "block type", "namespace", "erased", "alias") or ambient:
+                for name in self._names_declared(node):
+                    found[name] = found.get(name, True) and _erased(node)
+        return found
 
     @property
     def scope(self) -> Scope:
@@ -1277,7 +1316,10 @@ class FileBuilder:
             return  # `import "./side-effect"` binds nothing
         if not self._import_runs(node):
             for local, _ in self._imported_names(node):  # the name is bound here, to nothing known: no outer or global name fills the hole
-                self.scope.bind(self._name(local), Binding("var", evidence=[unknown_ref(REJECTED_IMPORT)]))
+                unknown = Binding("var", evidence=[unknown_ref(REJECTED_IMPORT)])
+                self.scope.bind(self._name(local), unknown)
+                if self._type_name(local) != self._name(local):  # a type-only name has a key for a value (`URL#0`) and one for a type, and an
+                    self.scope.bind(self._type_name(local), unknown)  # annotation of `URL` reads the second: it is not the global `URL` either
             return
         target, spec = self._target(source)
         for part in named(clause):
@@ -1339,8 +1381,12 @@ class FileBuilder:
         tests/test_js_rejected_imports.py.
           - Anywhere but the top level of the file (a function or method body, a block, an `if`, a class static block, a namespace): every
             tool refuses it, in a `.js`, `.mjs`, `.cjs`, `.ts`, `.mts` and `.cts` file alike (Node, esbuild, rollup and tsc all stop on it).
-            Only where the tree proves the place: under an `ERROR` node, or in a tree whose root is `ERROR`, the grammar has lost the structure
-            of a file that may be valid (`await orig<typeof import('./x')>()` does that), and the import is read as it was.
+            Only where the tree proves the place. Where any node that encloses the import (up to the file's root, which holds every error of the
+            file) has a syntax error anywhere inside it, before or after the import, or where the root is `ERROR`, the grammar has lost the
+            structure of a file that may be valid (`await orig<typeof import('./x')>()` does that), and the import is read as it was. That is wider
+            than "under an `ERROR` node": `function g() { import { go } from './t'; go(); const x = = 3 }` is read as written (no tool runs the
+            file, which is in `parse_errors`). An error in the statement of a top-level import decides nothing: `import { go = } from './t.mjs'`
+            in a `.cjs` file is unresolved like any other import there.
           - At the top level of a `.cjs` file: Node's CommonJS loader rejects `import`. esbuild, rollup and tsc accept it, so this is a choice of
             unresolved over an edge that only a build step makes true, not a proof (none of the js corpora holds such a file). A `.js` file
             under `"type": "commonjs"` is the same case for Node and keeps its edge: bundlers and tsc compile it, as they do the ordinary
@@ -1353,7 +1399,7 @@ class FileBuilder:
             if ancestor.has_error:
                 return True
             ancestor = ancestor.parent
-        if node.has_error or ancestor.type == "ERROR":
+        if ancestor.type == "ERROR":
             return True
         return parent.type == "program" and not self.file.endswith(".cjs")
 
@@ -1370,11 +1416,14 @@ class FileBuilder:
             declared = self._declare(declaration)
             if is_default:  # export default function label() {}: the name stays local, `default` is what is exported
                 if declared:
-                    self.exports.append(("default", declared[0]))
+                    self.exports.append(("default", declared[0], False))
                 else:
                     self.module.exports["default"] = Binding("var", evidence=[unknown_ref(ASSIGNED_UNTYPED)])
             elif not is_type:
-                self.exports.extend((name, name) for name in declared)
+                if not declared:  # an interface, a type alias, an enum, a namespace, anything after `declare`: exported, whatever it holds
+                    held, _ = declaration_of(declaration)
+                    declared = self._names_declared(held)
+                self.exports.extend((name, name, False) for name in declared)
             return
         if is_default:
             value = field_of(node, "value")
@@ -1382,7 +1431,7 @@ class FileBuilder:
                 return
             value = inner(value)
             if value.type == "identifier":
-                self.exports.append(("default", text(value)))
+                self.exports.append(("default", text(value), False))
             elif value.type in ("function_expression", "function", "generator_function", "class", "arrow_function"):
                 self.visit(value)
                 self.module.exports["default"] = Binding("var", evidence=[unknown_ref(ASSIGNED_UNTYPED)])
@@ -1399,22 +1448,23 @@ class FileBuilder:
         if source is not None:
             target, spec = self._target(source)
             if clause is not None:  # export { a, b as c } from "m"
-                for item in named(clause):
-                    name, alias = field_of(item, "name"), field_of(item, "alias")
-                    if item.type != "export_specifier" or name is None:
-                        continue
-                    exported = text(alias or name)
-                    if is_type or any(c.type == "type" for c in item.children):
+                for local, exported, marked in self._export_specifiers(clause):
+                    if marked or is_type:
+                        if exported in self.value_exported:
+                            continue  # a value of the name is exported already: a type statement replaces nothing of it
                         self.type_exported.add(exported)  # it stops an `export *` from supplying the name, and holds no value
+                    else:
+                        self.value_exported.add(exported)
                     if target is None:
                         self.module.exports[exported] = Binding("var", evidence=[self._bad_import(spec)])
                     else:
-                        self.module.exports[exported] = Binding("from", target, text(name))
+                        self.module.exports[exported] = Binding("from", target, local)
             elif namespace is not None:  # export * as ns from "m"
                 ns = next((c for c in named(namespace) if c.type == "identifier"), None)
                 if ns is not None:
                     bound = Binding("var", evidence=[self._bad_import(spec)]) if target is None else Binding("import", target)
                     self.module.exports[text(ns)] = bound
+                    self.value_exported.add(text(ns))
             elif target is not None:  # export * from "m"
                 self.module.star_imports.append(target)
             else:
@@ -1423,12 +1473,53 @@ class FileBuilder:
                 # declare is taken from another star
                 self.module.unread_stars.append(self.not_known.get(spec) or f"`{spec}` names no file ripple reads (it is missing, or a declaration file, which holds types and no code)")
         elif clause is not None:  # export { a, b as c }
-            for item in named(clause):
+            for local, exported, marked in self._export_specifiers(clause):
+                self.exports.append((exported, local, marked or is_type))
+
+    @staticmethod
+    def _export_specifiers(clause) -> list[tuple[str, str, bool]]:
+        """(local name, exported name, whether it is marked `type`) for each name an export clause lists. The grammar cannot read the word
+        `type` as a name in a list and puts an ERROR node into the clause where the program is valid: `export { type, other }` exports the
+        variables `type` and `other`, `export { type as go }` exports the variable `type` as `go`. Those shapes are read as the program means
+        them, by the words they are written with, and are never marked as types. A specifier with an error in it that is none of these shapes is
+        left out: what it names is not known."""
+
+        def words(node) -> list[str]:  # the words written in the node, in order (a node the grammar had to invent holds none)
+            if node.child_count == 0:
+                return [text(node)] if node.end_byte > node.start_byte else []
+            return [w for c in node.children for w in words(c)]
+
+        found: list[tuple[str, str, bool]] = []
+        items = named(clause)
+        skip = -1
+        for i, item in enumerate(items):
+            if i == skip:
+                continue
+            kids = item.children
+            if item.type == "ERROR":
+                if words(item) == ["type"]:  # `export { other, type }`
+                    found.append(("type", "type", False))
+                continue
+            if item.type != "export_specifier":
+                continue
+            spelled = words(item)
+            after = items[i + 1] if i + 1 < len(items) else None
+            if spelled == ["type", "as"] and after is not None and after.type == "ERROR" and len(words(after)) == 1:
+                found.append(("type", words(after)[0], False))  # `type as go`: the grammar reads a type-only export of `as`, then a stray `go`
+                skip = i + 1
+            elif item.has_error and spelled[:1] == ["type"]:
+                rest = spelled[1:]
+                if not rest:  # `export { type, other }` with the comma after `type` taken by the next element
+                    found.append(("type", "type", False))
+                elif len(rest) == 2 and rest[0] == "as":  # `type as default`
+                    found.append(("type", rest[1], False))
+                elif len(rest) == 2 and rest[0] == ",":  # `type, other`: the comma and the next name are inside this specifier
+                    found += [("type", "type", False), (rest[1], rest[1], False)]
+            elif not item.has_error:
                 name, alias = field_of(item, "name"), field_of(item, "alias")
-                if item.type == "export_specifier" and name is not None:
-                    self.exports.append((text(alias or name), text(name)))
-                    if is_type or any(c.type == "type" for c in item.children):
-                        self.type_exported.add(text(alias or name))
+                if name is not None:
+                    found.append((text(name), text(alias or name), any(c.type == "type" for c in kids)))
+        return found
 
     def _declare(self, node) -> list[str]:
         """Visit a declaration and return the names it declares (what `export` exports)."""

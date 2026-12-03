@@ -323,8 +323,10 @@ through one is unresolved with its reason, never an edge. That includes an ES im
 `import` is valid only at the top level of a file. In a function or arrow body, a block, an `if` or a class static block every tool refuses it (Node 24,
 esbuild, rollup and tsc all stop on it), in every file kind, so a call through the name is unresolved ("the receiver is named like a name that an
 `import` binds where the language rejects it"), never outside the repo and never the function or global of the same name outside: the name is bound
-where the import is written. Ripple calls an import misplaced only where the syntax tree proves the place: under an `ERROR` node, or in a file whose
-tree root is `ERROR` (valid files such as `await orig<typeof import('./x')>()` in a `vi.mock` do that), the import is read as written.
+where the import is written. Ripple calls an import misplaced only where the syntax tree proves the place. Where a node that encloses the import holds a syntax error anywhere
+inside it (before or after the import, not only above it), or the tree root is `ERROR`, the import is read as written, because the grammar has lost the
+structure of a file that may be valid (`await orig<typeof import('./x')>()` in a `vi.mock` does that). That also reads `function g() { import { go } from './t'; go();
+const x = = 3 }` as written, a file no tool runs. An error inside the import statement itself decides nothing.
 
 **A type-only import is a type and never a value.** `import type { T }` and `import { type T }` hold no value, so a call, `new`, tag or base class written
 with the name is unresolved. For most of them that is the run: a ReferenceError in Node, in esbuild's bundle and in tsc's emit. Where a global has the same
@@ -333,6 +335,11 @@ answer is unresolved too, not "outside the repo". The name still finds its class
 parameter, a return type), `export { T }` and `export default T` through a barrel, `as U`, and in JavaScript (Flow) files as in TypeScript ones. A
 type-only export (`export type { T }`, `export { type T }`, a re-export of an `import type`) is kept for types, is no value for a call, and stops an
 `export *` from supplying the name. A name that some statement of the file also imports as a value, or declares (`var`, `let`, `function`), is not marked.
+The same holds for what the module declares itself: `export type { T }`, `export { T }` or `export interface T {}` of an interface, a type alias, a class, an
+enum, a namespace or a `declare`d name stops the star too, as tsc has it (an explicit export beats `export *`); the answer for the name is then the module's,
+and an interface, an alias or a `declare` is not followed, so unresolved. A name that the module also exports as a value (`export type { I } from './i'`
+beside `export function I() {}`, which tsc rejects and esbuild runs) is the value, and no type mark is put on it. In a list the grammar cannot read, a
+variable named `type` (`export { type, other }`, `export { type as go }`) is read as the variable and marks nothing.
 
 At the top level the tools disagree for a file that Node's CommonJS loader reads, and the table in `tests/test_js_rejected_imports.py` holds each
 run. A `.cts` file, and a `.ts` file under `"type": "commonjs"`, keep the edge: tsc and esbuild compile the `import` to a `require`, which is what the

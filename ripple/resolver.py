@@ -1747,7 +1747,11 @@ class Resolver:
             return "the receiver is copied from a variable whose class is not known"
         if ref.kind == "item":
             return ASSIGNED_UNTYPED
-        named = self.resolve_chain(self.scopes[ref.scope], ref.expr.split("."))
+        before, self._type_position = self._type_position, ref.kind == "annotation"  # as `type_of` reads it: an annotation is a type position
+        try:
+            named = self.resolve_chain(self.scopes[ref.scope], ref.expr.split("."))
+        finally:
+            self._type_position = before
         if ref.kind == "annotation":
             if named.kind == "external":
                 return "the receiver is annotated with a name from outside the repo that ripple cannot prove is a class"
