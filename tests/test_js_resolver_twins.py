@@ -92,11 +92,13 @@ def test_the_same_import_without_the_json_file_is_still_an_edge(make_repo, confi
 
 
 @pytest.mark.parametrize("config, importer, library, spec, profile", [case for case in DIRECTORY_AND_TWIN if case.id.endswith("relative")])
-def test_a_trailing_slash_names_the_directory_whatever_json_file_is_beside_it(make_repo, config, importer, library, spec, profile):
-    """Node, esbuild and tsc all take src/lib/index.js for `./lib/`: the JSON file is no rival to a directory written as one. (A bare
-    name with a trailing slash is another answer, since esbuild bundles the file: see test_js_resolver_answers.py.)"""
+def test_a_trailing_slash_names_the_directory_to_all_but_vite_which_loads_the_json_file_beside_it(make_repo, config, importer, library, spec, profile):
+    """Node's require, esbuild and tsc take src/lib/index.js (or .ts) for `./lib/`, and Vite (its dev resolve and `vite build`) loads src/lib.json
+    (run in wave 4, see test_js_resolver_exts.py: this pinned the edge to the index, which Vite does not take). So it is unresolved, with both
+    files named. (A bare name with a trailing slash is another answer, since esbuild bundles the file: see test_js_resolver_answers.py.)"""
     repo = make_repo({**config, library: EXPORT, "src/lib.json": "{}", importer: ""})
-    assert modules_of(repo, profile).resolve(spec + "/", importer) == ("repo", "src/lib")
+    kind, why = modules_of(repo, profile).resolve(spec + "/", importer)
+    assert kind == "unresolved" and "src/lib.json" in why and library in why, (kind, why)
 
 
 @pytest.mark.parametrize("code", ["b/x.js", "b/x/index.js"])
@@ -155,10 +157,12 @@ def test_a_data_file_beside_a_module_file_node_does_not_add_an_extension_for_is_
     assert modules_of(repo).resolve("./lib", "src/main.js") == ("package", "./lib")
 
 
-def test_a_path_with_a_trailing_slash_does_not_name_the_data_file(make_repo):
-    """`./data/` is the directory, which is not there: Node throws, and nothing is proven to be a file."""
+def test_a_path_with_a_trailing_slash_is_not_missing_where_vite_loads_the_data_file(make_repo):
+    """`./data/` is the directory, which is not there: Node's require, esbuild and tsc resolve nothing, but Vite (dev and build) loads src/data.json
+    (this pinned `missing`, which is false for Vite). One tool loads it, so it is unresolved and names the file."""
     repo = make_repo({"src/data.json": "{}", "src/main.js": ""})
-    assert modules_of(repo).resolve("./data/", "src/main.js") == ("missing", "./data/")
+    kind, why = modules_of(repo).resolve("./data/", "src/main.js")
+    assert kind == "unresolved" and "src/data.json" in why, (kind, why)
 
 
 def test_a_path_that_names_nothing_is_still_missing_beside_other_json_files(make_repo):
@@ -326,11 +330,13 @@ def test_a_stylesheet_in_an_earlier_place_beats_a_later_place_that_holds_code(ma
 
 
 def test_a_stylesheet_beside_the_file_esbuild_takes_first_is_no_disagreement(make_repo):
-    """esbuild's order is .tsx .ts .jsx .js .css .json: data.js beats data.css, and the written `./data.css` is a package as ever."""
+    """esbuild's order is .tsx .ts .jsx .js .css .json: data.js beats data.css. The written `./sheet.css` was a package here; Node's require
+    runs a `.css` as JavaScript, so it is unresolved now (see test_js_resolver_exts.py)."""
     repo = make_repo({"src/data.css": "a {}", "src/data.js": "exports.f = 1;\n", "src/main.js": ""})
     assert modules_of(repo).resolve("./data", "src/main.js") == ("repo", "src/data")
     repo = make_repo({"src/sheet.css": "a {}", "src/main.js": ""})
-    assert modules_of(repo).resolve("./sheet.css", "src/main.js") == ("package", "./sheet.css")
+    kind, why = modules_of(repo).resolve("./sheet.css", "src/main.js")
+    assert kind == "unresolved" and "src/sheet.css" in why, (kind, why)
 
 
 def test_a_stylesheet_beside_a_json_file_is_a_data_file_either_way(make_repo):
@@ -412,10 +418,10 @@ def test_an_earlier_target_that_is_a_directory_holding_only_a_data_index_beats_a
 
 
 def test_an_earlier_target_that_is_itself_a_json_file_beats_a_later_place_that_holds_code(make_repo):
-    """esbuild and tsc both resolve a/x.json, so the edge to b/x.js is wrong: no tool takes it."""
+    """esbuild and tsc both resolve a/x.json, so the edge to b/x.js is wrong: no tool takes it. It holds no code, so the answer is the
+    package `./data.json` is (this was unresolved, the answer for a shape no proof reached; test_js_resolver_exts.py has the twins)."""
     repo = make_repo({**PATHS_EXACT, "a/x.json": "{}", "b/x.js": "exports.f = 1;\n", "main.js": ""})
-    kind, why = modules_of(repo).resolve("@/x", "main.js")
-    assert kind == "unresolved" and "a/x.json" in why, (kind, why)
+    assert modules_of(repo).resolve("@/x", "main.js") == ("package", "@/x")
 
 
 def test_an_earlier_directory_that_holds_nothing_a_bundler_takes_does_not_hide_a_later_place(make_repo):
@@ -504,12 +510,9 @@ def test_a_file_with_no_extension_in_a_package_directory_is_still_a_package(make
     assert modules_of(repo).resolve("../node_modules/foo/LICENSE", "src/main.js") == ("package", "../node_modules/foo/LICENSE")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN-WRONG: Node's require loads any extension it has no loader for as JavaScript (it ran src/data.txt), esbuild loads it as "
-    "text and Vite loads nothing, so `./data.txt` is not known to be a data file; ripple answers package, as it does for a written .svg or .png",
-)
 def test_a_written_file_of_an_extension_node_runs_as_javascript_is_not_a_package(make_repo):
+    """Node's require loads any extension it has no loader for as JavaScript (it ran src/data.txt), esbuild loads it as text: so `./data.txt` is
+    not known to be a data file, nor is a written .svg or .png (the shape was KNOWN-WRONG here; test_js_resolver_exts.py has every extension)."""
     repo = make_repo({"src/data.txt": "exports.marker = 1;\n", "src/main.js": ""})
     assert modules_of(repo).resolve("./data.txt", "src/main.js")[0] == "unresolved"
 
