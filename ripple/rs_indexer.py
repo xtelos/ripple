@@ -539,7 +539,9 @@ class Scope:
     use_cfg: dict[str, list[bool]] = field(default_factory=lambda: defaultdict(list))  # name -> whether each of its imports is under a #[cfg]
     glob_cfg: list[bool] = field(default_factory=list)  # whether each glob is under a #[cfg]
     use_keys: dict[str, list[frozenset]] = field(default_factory=lambda: defaultdict(list))  # name -> the keys of the cfgs each import is under (empty when it is under none)
+    glob_keys: list[frozenset] = field(default_factory=list)  # the keys of the cfgs each glob is under (empty when it is under none)
     anonymous: bool = False  # `use Trait as _`: a trait this scope has in scope without a name
+    anon_uses: list[tuple] = field(default_factory=list)  # (path segments, visibility, under a #[cfg], keys) of each `use Trait as _`
     macro_calls: list[tuple[str, bool]] = field(default_factory=list)  # (last segment, path starts at std) of each macro invoked as an item or a statement
     attribute_macro: bool = False  # an attribute macro or a derive that is not the standard library's is written on an item here
     item_macros: bool = False  # a macro invoked here may generate names (set once every crate is collected: see Index.mark_macros)
@@ -1935,6 +1937,8 @@ class Index:
         self.cuts = 0
         self.cache: dict[tuple, list] = {}
         self.reach_cache: dict[int, list] = {}
+        self.renames: dict[str, set] | None = None  # name -> the names a `use` gives to what it names (`use m::Tr as T2;`): see rename_table
+        self.any_anonymous = False  # whether any scope of the repo has a `use ... as _` (set with renames)
         self.erroneous: set[str] = set()  # files the parser read with errors (read_repo sets it once every tree is built)
         self.unread_why: dict[int, str] = {}  # id(ctx) -> a `mod` of the crate that names no file, or a file outside the walk (read_repo)
         self.lost_file: str | None = None  # a file the parser could not read at all: it belongs to a crate ripple cannot tell
@@ -2850,6 +2854,7 @@ class Index:
                 segs = segs[:-1]
             if alias == "_":
                 scope.anonymous = True
+                scope.anon_uses.append((segs, vis, cfg, keys))
             else:
                 scope.uses[alias].append(segs)
                 scope.use_vis[alias].append(vis)
@@ -2860,6 +2865,7 @@ class Index:
             scope.globs.append(prefix + (path_segs(p, src) if p is not None else []))
             scope.glob_vis.append(vis)
             scope.glob_cfg.append(cfg)
+            scope.glob_keys.append(keys)
         elif t == "scoped_use_list":
             p = node.child_by_field_name("path")
             self.collect_use(scope, node.child_by_field_name("list"), prefix + (path_segs(p, src) if p is not None else []), src, vis, cfg, keys)
@@ -3194,6 +3200,9 @@ class Index:
             unreadable = True
             uncertain.append(EDITION)
         conditional = False  # a name found through a glob, a use or an item under a #[cfg]
+        sure_found: set = set()  # the results a glob that is under no #[cfg] brings in, of an item that is under none
+        cond_found: dict = {}  # the results a glob or an item under a #[cfg] brings in
+        cond_unknown = False  # a glob under a #[cfg] that brings something ripple cannot name
         for number, segs in enumerate(s.globs):
             if old:
                 break
@@ -3222,8 +3231,18 @@ class Index:
                     continue
                 found += [g for g in got if g[0] != "unknown"]
                 uncertain += [g[1] for g in got if g[0] == "unknown"]
-                conditional |= bool(got) and (s.glob_cfg[number] or any(g[0] == "def" and g[1].extra.get("cfg") for g in got))
+                if bool(got) and (s.glob_cfg[number] or any(g[0] == "def" and g[1].extra.get("cfg") for g in got)):
+                    conditional = True
+                for g in got:
+                    if g[0] == "unknown":
+                        cond_unknown |= s.glob_cfg[number]  # what the glob brings with its cfg on is not known
+                    elif s.glob_cfg[number] or g[0] == "def" and g[1].extra.get("cfg"):
+                        cond_found[_key(g)] = g
+                    else:
+                        sure_found.add(_key(g))
         found = _unique(found)
+        if found and conditional and not cond_unknown and self.same_without_cfg(s, name, ns, guard, first, found, sure_found, cond_found):
+            conditional = False
         if found:
             return [("unknown", CFG_UNKNOWN)] if conditional else found
         unreadable |= bool(uncertain)
@@ -3263,6 +3282,21 @@ class Index:
         if maybe:
             return [("unknown", why)]
         return [("unknown", NOT_FOUND)] if first else []
+
+    def same_without_cfg(self, s: Scope, name: str, ns: str, guard: tuple, first: bool, found: list[tuple], sure: set, gated: dict) -> bool:
+        """Whether the globs under a #[cfg] give a trait only what it is without them, so the cfg decides nothing about the name: `use a::*;
+        #[cfg(x)] use b::*;` where `b` re-exports the trait `a` does. The globs under no cfg (`sure`, all of `found` then) give the same trait, or, in
+        a block with none, the scope around it gives exactly what they do. A gated glob that gives the name another def is not this: with the cfg on
+        that is a second meaning of the name. Only traits: the in-scope check (reach_trait) reads the cfg of every hop to one, and nothing does
+        for the other kinds of item, which keep the answer they had (CFG_UNKNOWN)."""
+        if not gated or any(g[0] != "def" or g[1].kind != "trait" for g in gated.values()):
+            return False
+        if sure:
+            return all(k in sure for k in gated)
+        if s.outer is None:
+            return False
+        around = self.lookup(s.outer, name, ns, guard, first)
+        return bool(around) and all(r[0] != "unknown" for r in around) and {_key(r) for r in around} == {_key(r) for r in found}
 
     def resolve_path(self, s: Scope, segs: list[str], ns: str, guard: tuple = (), is_use: bool = False) -> list[tuple]:
         """What a path written in a scope is. A use path is every namespace its last segment is in."""
@@ -3555,8 +3589,40 @@ class Index:
             td = target[1]
             if self.written_trait(body, target):
                 return True
-            return ("def", td) in self.lookup(body.scope, td.name, "type")
+            return bool(self.names_in_scope(body, td)) or self.reach_anon(body.scope, td, frozenset()) != "none"
         return True  # a trait from outside the repo: a call that names its function compiles only with it in scope
+
+    def trait_names(self, td: Def) -> list[str]:
+        """The names a `use` may give the trait: its own, and the name every `use` gives to something that goes by one of those (`use m::Tr as T2;`,
+        `pub use r::T2 as T3;`), in any scope of the repo. A name that no `use` of the call's scope ties to the trait is not asked about (names_in_scope)."""
+        renames = self.rename_table()[0]
+        names, todo = [td.name], [td.name]
+        while todo:
+            for alias in sorted(renames.get(todo.pop(), ())):
+                if alias not in names:
+                    names.append(alias)
+                    todo.append(alias)
+        return names
+
+    def rename_table(self) -> tuple[dict[str, set], bool]:
+        """(name -> the names a `use ... as` of the repo gives to what goes by it, whether any scope has a `use ... as _`), read once."""
+        if self.renames is None:
+            renames: dict[str, set] = defaultdict(set)
+            anonymous = False
+            for ctx in self.ctxs:
+                for sc in self.all_scopes(ctx):
+                    anonymous |= bool(sc.anon_uses)
+                    for alias, entries in sc.uses.items():
+                        for segs in entries:
+                            if segs and segs[-1] != alias:
+                                renames[segs[-1]].add(alias)
+            self.renames, self.any_anonymous = renames, anonymous
+        return self.renames, self.any_anonymous
+
+    def names_in_scope(self, body: Body, td: Def) -> list[str]:
+        """The names of the trait that mean it where the call is (the lookup of the name gives the trait): by its own name, or by one a `use ... as`
+        gave it. A name the scope gives to something else (a local item, another import of it) does not."""
+        return [n for n in self.trait_names(td) if ("def", td) in self.lookup(body.scope, n, "type")]
 
     # ---- which impls a path through a type can reach
     def reach(self, ctx: CrateCtx) -> list[CrateCtx]:
@@ -3763,7 +3829,9 @@ class Index:
         target = spec.trait_target
         if target is None or target[0] != "def" or self.written_trait(body, target):
             return False
-        return self.reach_trait(body.scope, target[1].name, target[1], self.call_cfg(body)) == "no"
+        td, held = target[1], self.call_cfg(body)
+        reached = [self.reach_trait(body.scope, n, td, held) for n in self.names_in_scope(body, td)] + [self.reach_anon(body.scope, td, held)]
+        return "yes" not in reached and "no" in reached
 
     def reach_trait(self, s: Scope, name: str, td: Def, held: frozenset, guard: tuple = ()) -> str:
         """How a scope reaches the trait `td` by the name `name`, the way `lookup` looks the name up (the scope's own items and imports, else its
@@ -3787,16 +3855,49 @@ class Index:
         if s.uses.get(name):  # an import of the name ends the search here, as in the lookup (one that gives no type is refused by it first)
             return "none" if not ways else "yes" if any(ways) else "no"
         brought = False
+        gated = []  # whether each way is certain but for the cfg of its glob
         for number, segs in enumerate(s.globs):
             modules, sure = self.module_hop(s, segs, held, (("glob", id(s), number),))  # as the lookup reads a glob's path: the glob itself is cut
+            under = not s.glob_cfg[number] or cfg_covers(s.glob_keys[number], held)
             for module in modules:
                 reached = self.reach_trait(module, name, td, held, guard)
                 if reached != "none":
                     brought = True
-                    ways.append(sure and reached == "yes")
+                    ways.append(sure and reached == "yes" and under)
+                    gated.append(sure and reached == "yes" and not under)
         if brought:
-            return "yes" if any(ways) else "no"
+            if any(ways):
+                return "yes"
+            if s.outer is not None and all(gated) and self.reach_trait(s.outer, name, td, held, guard) == "yes":
+                return "yes"  # the globs bring the trait in only under a cfg, and the scope around brings it in whatever the cfg is
+            return "no"
         return self.reach_trait(s.outer, name, td, held, guard) if s.outer is not None else "none"
+
+    def reach_anon(self, s: Scope, td: Def, held: frozenset, guard: tuple = (), viewer: Scope | None = None) -> str:
+        """How a scope has the trait `td` in scope without a name (`use m::Tr as _;`), as reach_trait answers for a name: "yes", "no" or "none". An
+        import of that kind names nothing, so nothing shadows it and no lookup finds it: every scope around the call (a block's, up to its module)
+        has its own, and so has a module a glob of the scope goes to, when the import is visible to the glob (`pub use m::Tr as _;`), under the
+        same rules for a glob and for the modules on a path as reach_trait follows."""
+        if (id(s), "_") in guard or not self.rename_table()[1]:  # (a 2015 crate never gets here: every path call of one is refused first, EDITION)
+            return "none"
+        guard = (*guard, (id(s), "_"))
+        ways = []
+        for segs, vis, under_cfg, keys in s.anon_uses:
+            if self.sees(vis, s, viewer) and ("def", td) in self.resolve_path(s, segs, "type", is_use=True):
+                modules, sure = self.module_hop(s, segs[:-1], held) if len(segs) > 1 else ([], False)
+                ways.append((not under_cfg or cfg_covers(keys, held)) and sure and any(self.reach_trait(m, segs[-1], td, held) == "yes" for m in modules))
+        for number, segs in enumerate(s.globs):
+            if not self.sees(s.glob_vis[number], s, viewer):
+                continue
+            modules, sure = self.module_hop(s, segs, held, (("glob", id(s), number),))
+            under = not s.glob_cfg[number] or cfg_covers(s.glob_keys[number], held)
+            for module in modules:
+                reached = self.reach_anon(module, td, held, guard, viewer or s)
+                if reached != "none":
+                    ways.append(under and sure and reached == "yes")
+        around = self.reach_anon(s.outer, td, held, guard, viewer) if s.outer is not None else "none"
+        here = "none" if not ways else "yes" if any(ways) else "no"
+        return "yes" if "yes" in (here, around) else "no" if "no" in (here, around) else "none"
 
     def module_hop(self, s: Scope, segs: list[str], held: frozenset, guard: tuple = ()) -> tuple[list[Scope], bool]:
         """(the scopes of the modules a path written in a scope may name, whether it certainly names the one it seems to): every module on the
