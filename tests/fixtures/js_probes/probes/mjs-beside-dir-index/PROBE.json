@@ -111,6 +111,12 @@
     "c.js|./x": "Vite takes x.mjs, the compiler x/index.js",
     "d.jsx|./x": "Vite takes x.mjs, the compiler x/index.js",
     "e.mjs|./x": "Vite takes x.mjs, the compiler x/index.js",
-    "f.cjs|./x": "Vite takes x.mjs, the compiler x/index.js"
+    "f.cjs|./x": "Vite takes x.mjs, the compiler x/index.js",
+    "a.ts|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js",
+    "b.tsx|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js",
+    "c.js|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js",
+    "d.jsx|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js",
+    "e.mjs|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js",
+    "f.cjs|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js"
   }
 }

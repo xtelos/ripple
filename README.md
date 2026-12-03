@@ -455,8 +455,17 @@ the repo: a file in a hidden directory or in the root `dist`, `build` or `env` (
 reason, as is a path that leaves the repo by `..` and walks back in (`../repo/a.mjs` from the root of `repo`, found on the file
 system, a link back in included), for either language. An entry of the repo whose name starts with two dots (`./..x/a.mjs`,
 `./..lib.mjs`) does not leave it and is read like any other relative path: the file at the root is an edge, one in a skipped
-directory is unresolved. A path that leaves for good, a JSON, CSS or image file, and a file of a package in `node_modules` are
-packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages). A
+directory is unresolved. A path that leaves for good, a JSON file, and a file of a package in `node_modules` are
+packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages).
+A written file of any other extension is a file of the repo that some tool runs: Node's require has a loader for `.js`, `.json` and
+`.node` only and runs every other extension as JavaScript (it ran `exports.marker = 1` in a `.txt`, `.svg`, `.png`, `.css`, `.html`,
+`.md`, `.graphql`, `.wasm`, `.json5` and `.JSON`, which it does not read as JSON, and loads a `.node` as a native addon), while esbuild
+loads `.css` and `.txt` as data and refuses `.svg`, `.png` and the rest, Vite makes an asset of images, text and CSS and reads
+`.graphql`, `.node` or `.json5` as JavaScript, and tsc resolves none. So `./data.txt`, `./logo.svg`, `./logo.png`, `./style.css` and
+`./data.JSON` are unresolved with a reason that names the file, for either language and for a bare name that `baseUrl` or `paths`
+reach; only `.json` is data to every tool. The cost is for the image or stylesheet import of a bundled app: a call through
+`import logo from './logo.svg'` was outside the repo and is unresolved now (a file under `node_modules`, and a bare package name, are
+packages as before). A
 relative import of a `.vue`, `.svelte` or `.astro` file, which ripple does not read, is unresolved (an alias that names one, or a
 file the walk skips, is too), and a path with no extension, or a directory's `/index`, that a resolver gives one (`.js`, `.d.ts`,
 `.vue`) to such a file names that file and is never "missing"; only a path that names nothing is. A relative specifier with a `?`,
@@ -491,8 +500,33 @@ extensionless import is unresolved when the
 tools name different code files: Vite and Rollup try `.mjs .js .mts .ts .jsx .tsx .json`, esbuild `.tsx .ts .jsx .js .css .json`, and Node's
 require (for a JavaScript importer, in the file and in the directory's index alike) `.js .json .node`, so `lib.jsx` beside `lib.js` (esbuild
 takes `lib.jsx`), `lib.ts` beside `lib.tsx` (esbuild takes `lib.tsx`) and `index.jsx` beside `index.json` (Node's require takes the JSON) name
-no one file. Not modelled: esbuild's refusal to add `.mjs`, `.mts`, `.cjs` and `.cts` (`lib.mjs` alone), and Node's require loading any
-other extension (`./data.txt`) as JavaScript, which keeps a written file of an extension no tool reads as code a package. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
+no one file. esbuild adds none of `.mjs`, `.mts`, `.cjs` and `.cts` to an extensionless path (`./lib` beside only `lib.mjs` fails to resolve),
+tsc and Node's require add none, Vite adds `.mjs` and `.mts` (after the path as written and before the directory) and, in `vite build`
+only, `.cjs` as the last thing it tries, and nothing adds `.cts`. So `./lib` beside only `lib.cjs` is unresolved (it was
+`missing`), beside only `lib.cts` it is still `missing`, and beside `lib.js` or a directory's index it keeps the edge. A `.mjs`
+or `.mts` beside the `.ts` a TypeScript importer names is a rival to it (Vite takes the module file, tsc and esbuild the `.ts`),
+where a `.js` beside a `.ts` is still read as the build output of it. An earlier `paths` target written as a JSON file
+(`"@/x": ["a/x.json", "b/x.js"]`) is the data file esbuild and tsc both load, so the import is a package (it was unresolved),
+unless an earlier target holds anything else (a directory, or a link from `node_modules` to a directory of the repo, a workspace package, whose
+files both tools load), or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to the later target) or a link to
+code, which stay unresolved. Only a target WRITTEN with the extension counts: tsc reads the extension of the target. A `.json` that the specifier
+or a `*` supplies (`"@/*": ["a/*"]` with `import '@/x.json'`, or `x.json` under `baseUrl`) is a name tsc adds an extension to, so with
+`resolveJsonModule` off (it is off under `node16` unless set) it loads an `x.json.ts` beside `x.json` where esbuild loads `x.json`: that import
+is unresolved, as it was before. A link from `node_modules` to a directory of the repo (`node_modules/foo` to `packages/foo`) behind a `paths`
+target is repo code to esbuild and tsc, so it is unresolved and no longer a package, with or without a JSON target behind it. A directory
+written with a trailing slash (`./lib/`, `../lib/`), or as `.`,
+`./`, `..` or `../`, is the directory's index file to Node's require, esbuild and the compiler, and Vite (its dev server and `vite build`)
+tries the file of the directory's name first: it loads `lib.js`, `lib.mjs`, `lib.mts`, `lib.ts` or `lib.json` for `./lib/`, beside
+`lib/index.js` too, and `src.js` beside the directory `src` for `.` and `..`, and a link to a file outside the repo counts as that file (the
+bundlers load it). `vite build` also loads `lib.cjs`, but as the last thing it tries, after the directory's index, so a `lib.cjs` beside a
+directory that has its index changes nothing (`./lib/`, `.` and `..` keep the edge) and one beside no directory is the open case. So where such a
+file is beside the directory the import is unresolved and names both files (`./lib/` beside only `lib.mjs` was `missing`, and beside
+`lib.js` and `lib/index.js` an edge to the index), and `./lib/` beside only `lib.cts` is still `missing`. A written `./lib.js/` is `lib.ts` to
+Vite (`.jsx` is `lib.tsx`, `.mjs` is `lib.mts`, `.cjs` is `lib.cts`), for an importer of either language, and the file itself where it exists. A
+directory with only its index (`./lib/`, `.`, `..`) keeps its edge. A `paths` target written with a trailing slash (`"@/x": ["a/lib/"]`) is read
+the same way, with esbuild in Vite's place: it loads `a/lib.js` first where tsc takes `a/lib/index.js`, but only where no earlier target holds a
+file for the path (`["b/x", "a/lib/"]` with a `b/x.js` is the edge to `b/x.js`, which both load). The reasons name a tool only for what it did:
+Node's require reads no `paths` and loads no `.ts` index, and where there is no directory the compiler and Node's require resolve nothing. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
 `require.main.exports.f()`, `new exports.C()`, `<exports.C />`, `process.mainModule.exports.f()`, `require.resolve(...)`)
 reaches the modules' own objects (this file's exports, the loader, the entry module), which ripple does not follow, so in a
 JavaScript or TypeScript file it is unresolved and never counted as outside the repo. Only a declaration of the name that gives
@@ -735,9 +769,25 @@ and so a method reached through its type) names nothing for that caller: the cal
 does not compile it. That holds on every way of writing the call: `d.Only(x)`, a dot import's `Only(x)`, a generic call
 (`Only[int](x)`, `d.Only[int](x)`), a conversion to the type (`d.T(x)`, `(*d.T)(x)`, `Box[int](x)`). It is not said when a file
 ripple could not read may declare the name, or when a dot import of a package outside the repo may bind it: the call is then
-unresolved for another reason, except that a generic call or conversion a library file writes through the name of a package with
-an unreadable file is, as before, not recorded at all. A name declared as one kind in a library file and as another in a test file is still read as one name with
-two meanings, so a call through it stays unresolved. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
+unresolved for another reason (a generic call or a conversion written through a package with an unreadable file, `d.X[int](1)` or
+`(*d.T)(nil)`, is open for that reason; it used to leave no record). A name declared as one kind in a library file of `d` and as
+another in a test file of `d` (a function in `d/f_linux.go`, a variable in `d/f_windows_test.go`) is the library one for a caller
+that cannot see the test file, so `d.F()` in `e` draws its edge, and a type declared in both is the library type for it; for a
+caller that may see the test file (`d`'s external test package, a library file `d`'s tests link) it is still a name with two
+meanings, so a call through it stays unresolved, and a generic call or a pointer conversion through a name that may be a
+function says so instead of leaving no record (a conversion to a type that is a type in every file it has runs no code and has no
+record). Whether a test binary of `d` may link a package is read under every module that can build `d`: `go test n/d` run from
+another module of the repo whose `go.mod` replaces `n` with the checkout reads `d`'s tests' imports under that module's replaces,
+so the union of what they link counts, and one that cannot be placed leaves the name open. A name written before a dot that a local,
+a parameter or a package-level name of the file is (`d.Z[k](1)` with `d` a value) is no package qualifier: the call is an element of
+a field called by index and says so, whatever `d.Z` the import has. A type that is an interface in a library file and a struct in a
+test file is an interface for the library caller, with no methods of its own. The type a result names (`func Mk() T` in
+`d/d.go`) is read from `d`'s own file, which has both declarations, so it stays one ambiguous type for every caller (a lost edge,
+never a wrong one). The type text that decides whether a type implements an interface reads a type `d.T` through the test files the
+file that writes it has: a type only `d`'s tests declare is no type of a package no test binary of `d` links, which no program
+builds, so no `implements` edge goes there. When what is left of the type after the hidden test files is declared in a file built
+on some builds only (a platform file, a build line), it says nothing about another file's build (`foo` here and `!foo` there are in
+no build together), so such a type gives no text and no interface shape: the edge is not drawn. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
 a helper that `export_test.go` exports) is as sure for the external test package as for the package's own tests, and not
 sure for a library file or another directory's tests. Every memo is keyed on what the calling file changes about its answer
 (the declarations its build has, how a name reads in it), so a call's answer does not depend on which call was resolved

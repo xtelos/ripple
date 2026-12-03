@@ -421,12 +421,11 @@ def test_a_file_ripple_cannot_read_may_declare_the_name_and_the_call_is_not_call
 SILENT = [c for c in ROUTES if c.startswith("qualified") and "plain" not in c and "two arguments" not in c]
 
 
-@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a generic call or conversion written through a package whose directory has an unreadable file is no record for a library caller")
 @pytest.mark.parametrize("case", SILENT, ids=SILENT)
 def test_a_library_caller_of_a_qualified_generic_name_in_a_directory_with_an_unreadable_file_is_recorded(tmp_path, case):
     # Not the fault of the name being only in tests: ripple cannot show a library file lacks d's test files when a file of d is unreadable
-    # (test_binary_may_link is unknown), so the name is kept, and function_named refuses a name that file may declare another way,
-    # which leaves `d.X[int](1)` and `(*d.T)(nil)` with no outcome, as on main for any name of such a package.
+    # (test_binary_may_link is unknown), so the name is kept, and the file it cannot read may declare it another way. `d.X[int](1)` and
+    # `(*d.T)(nil)` are then open for that reason (package_name), where they used to have no record at all.
     root = routes_layout(tmp_path, case, test=False)
     write(root, {"d/bad.go": "package d\n\nfunc ( {\n"})
     graph = build_graph(root, GO)
@@ -611,15 +610,14 @@ def test_go_runs_x_s_test_file_type_through_the_library_file_x_s_tests_link(tmp_
     assert vetted.returncode != 0 and "undefined: x.T" in vetted.stderr, "TestE is in no build that compiles: " + vetted.stderr
 
 
-# ---- KNOWN-WRONG: a name declared in a library file of d and, as another kind, in d's test file --------------------------------
+# ---- a name declared in a library file of d and, as another kind, in d's test file --------------------------------------------
 #
-# The names of a package are one set per name (Package.names), so a function in d/f_linux.go beside a variable of the same name in
-# d/f_windows_test.go reads as a name with two meanings, whichever caller asks. Go compiles e against the library file alone. The
-# call stays unresolved, which is never wrong, but its reason ("which one wins is not known") is false for a caller that cannot
-# see the test file, and the edge Go proves is lost.
+# The names of a package are one set per name (Package.names), but what a caller reads of them is the kinds its own build has
+# (Resolver.kinds): a function in d/f_linux.go beside a variable of the same name in d/f_windows_test.go is a function for a caller in
+# another directory, which Go compiles against the library file alone. The callers that may see the test file keep the conflict
+# (tests/test_go_names_by_caller.py holds the matrix, both orders and the twins).
 
 
-@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: Package.names holds the kinds of every declaration of a name, whichever caller asks")
 def test_a_function_beside_a_variable_of_the_same_name_in_d_s_test_file_is_the_library_function_for_another_directory(tmp_path):
     root = both_layout(tmp_path, lib=True, test=False)
     write(root, {"d/f_windows_test.go": 'package d\n\nvar F = "F windows test"\n'})
@@ -628,7 +626,6 @@ def test_a_function_beside_a_variable_of_the_same_name_in_d_s_test_file_is_the_l
     assert answers(graph, "Lib")["Lib"] == (["F"], [])
 
 
-@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a type declared twice is one ambiguous type, whichever caller asks")
 def test_a_type_beside_a_test_file_type_of_the_same_name_is_the_library_type_for_another_directory(tmp_path):
     root = write(
         tmp_path,
