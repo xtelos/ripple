@@ -217,9 +217,9 @@ SYMBOL_ID = re.compile(r"^(?P<package>[^:\s]+):(?P<name>[A-Za-z_]\w*)(?P<subtest
 def normalize(repo: Path, tests: list[str]) -> list[str]:
     """The tests with each Go symbol id as `impact` hands it out turned into the `file::TestName` form.
 
-    `impact` lists a Go test function among the callers to update (a Go repo has no collected tests, so
-    its `tests` list is empty), as `example.com/m/pkg:TestName` (`.../pkg_test:TestName` for an external
-    test package) under the file it is in. That id names no path, so it is looked up in the repo's own
+    `impact` lists the Go tests `go test` runs under `tests` as `file_test.go::TestName` (which needs no
+    lookup, see go_tests.py), and every test function among the callers by its symbol id, as
+    `example.com/m/pkg:TestName` (`.../pkg_test:TestName` for an external test package) under the file it is in. That id names no path, so it is looked up in the repo's own
     modules; one that finds no declaring file is left as it was, for the checks that follow to refuse.
     """
     repo = repo.resolve()

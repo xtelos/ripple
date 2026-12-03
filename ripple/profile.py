@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .go_tests import GoTestCollection
+from .java_tests import JavaTestCollection
 from .model import Graph
 from .pytest_collection import PytestCollection
 
@@ -498,7 +499,7 @@ JAVA = LanguageProfile(
     allocator_name="",
     implicit_base="java.lang.Object",
     has_universal_member=lambda name: name in _JAVA_OBJECT_MEMBERS,
-    test_collection=NoTestCollection,  # JUnit is not collected yet: impact lists every caller as code
+    test_collection=JavaTestCollection,  # the indexer decides which methods the build runs as tests (java_tests.py), the graph holds the ids
     default_test_command=_no_java_test_command,
     failure_prefixes=(),
 )

@@ -1459,7 +1459,8 @@ pass instead. With no arguments it runs
 `mvn -B --fail-at-end test` (every module of the reactor; `--fail-at-end` so an independent module still runs after a
 failure). The arguments:
 
-- the id `impact` lists for a JUnit test method, `com.acme.shop.CartTest.addsItems()` (`...CartTest.Receipts.receiptHasTotal()`
+- the id `impact` lists under `tests` (`src/test/java/com/acme/shop/CartTest.java::CartTest.addsItems`, see "Java tests in `impact`"
+  below) or the id it writes for a caller, `com.acme.shop.CartTest.addsItems()` (`...CartTest.Receipts.receiptHasTotal()`
   for a nested class, parameter types as `impact` writes them), a test `.java` file (the test classes it declares), or a
   directory (a module, or a directory of modules, as a whole, or the test classes under a test source directory);
   `file.java::Class[.Nested][.method[(types)]]` is the same thing with the file named. An id that names two files (the same
@@ -1551,7 +1552,6 @@ ran. The
 result has the usual keys plus `problems`, `counts` and `notes`; failures read `FAILED file.java::Class.method: message`.
 What it does not read: TestNG, a build whose reports are written outside the repo (nothing is found, so it is not
 passed), failsafe integration tests (`verify`, not `test`: named in `notes`, never expected), and Kotlin tests. `--test-command` still means exactly that command.
-Java's profile is untouched (its fields are hashed into the cache key).
 
 **`check` for Java on Gradle** (`ripple/gradle_check.py`) is the same check for a root with `build.gradle`, `build.gradle.kts` or
 `settings.gradle*` and no `pom.xml`. The verdict is what Gradle itself reports, not ripple's reading of the tests: ripple's init
@@ -1667,6 +1667,54 @@ those jobs took 1844 to 2339 s (31 to 39 minutes) against 814 s and 824 s on mai
 in `gradle-live`: in its first two runs (45695015338 and 45695001769, both on a cache miss) the job took 843 s and 1031 s (14 and 17
 minutes), of which the tests were 792 s and 976 s and the fill 29 s and 32 s, with 98 collected and 98 passed in each. Not run by anything: TestNG, Kotlin, Spock and the retry
 plugin (no jars offline, as above).
+
+**Java tests in `impact`.** A JUnit method that reaches the symbol is listed under `tests` as
+`src/test/java/com/acme/shop/CartTest.java::CartTest.addsItems` (the repo-relative file, the class chain, the method: the form
+`check` takes with the file named), so the ids go straight into `check`: `ripple check --lang java <id>`. An id is given only when
+both hold: the repo's build would run that test at its defaults, and `check` takes the id and runs exactly that one test.
+`ripple/java_tests.py` decides it, from the source and the build files, and never runs a build. The rules were measured against
+real Maven (surefire 3.5.2 with JUnit 5.11.3, the vintage engine and surefire's JUnit 4 provider) and Gradle 9.9.1, and
+`tests/test_java_impact_tests.py` runs them again: every id it lists is run by real `ripple check` and ran one method, and with the
+symbol broken it fails.
+
+- JUnit 5 (`@Test`, `@ParameterizedTest`, `@RepeatedTest`): a method that is not private or static and returns void (a `@Test` may take
+  only a `TestInfo` or a `TestReporter`), in a class that is not abstract; a `@Nested` class through its outer class. Surefire runs top-level
+  classes named `Test*`, `*Test`, `*Tests` or `*TestCase`: `CartChecks` gets no id under Maven (`mvn test` never runs it) and does under Gradle,
+  which hands every class to the engine. A static nested class without `@Nested` is run by Gradle and not by surefire, so it has no id.
+- JUnit 4 and 3: a JUnit 4 test needs the vintage engine in the module's own dependencies when Jupiter is on the class path (without it
+  `mvn test` is green with none of them run, measured), or no JUnit Platform at all, which ripple proves only for a module whose every
+  direct dependency it knows to be a plain library. JUnit 4 fails a whole class (`initializationError`) for a class that is not public, a
+  constructor with parameters, or a `@Test`, `@Before` or `@After` method that is not public void with no parameters, so no test of such a
+  class has an id. A JUnit 3 test is a public void non-static `test*()` of a class that extends `junit.framework.TestCase` directly.
+- The build: Maven when the root has a `pom.xml` and no Gradle file, Gradle when it has only Gradle files (both, or neither, give no id). The file
+  must be in a test source root of a module the root pom lists. A pom is read for what changes the run: `skipTests`, `groups`,
+  `testFailureIgnore`, a surefire configuration key outside a short list (`includes`, `excludes`, `test`, a provider and the like), a second bound
+  surefire execution, a compiler `testExcludes`, packaging `pom`, a surefire older than 2.22, TestNG, a parent pom that is not in the repo (it may
+  configure any of them), a moved `<build><directory>` (`check` reads `target/` only), `-P` or `-Dtest` in `.mvn/`. A profile with no `<activation>` is not read, since only `-P` turns it on. A Gradle build is read only
+  when it is a plain one (the java plugins, no `sourceSets`, filters, tags, applied scripts, `subprojects` blocks, convention plugins or `buildSrc`) and
+  its script says its framework: `useJUnitPlatform()`, or nothing, which is JUnit 4 (a JUnit 5 test is then discovered by nobody, measured).
+  The poms and Gradle files are fingerprinted with the sources, so an edit to one rebuilds the ids.
+
+What `impact` gives no id, it says: `tests_not_listed` holds each caller that looks like a test, with the reason (it stays among the callers too). The cases
+with no id: `@Disabled` and `@Ignore` (also through a meta-annotation of the repo), `@Enabled*` and `@Disabled*` conditions, a `@RunWith` other than
+`JUnit4`, a meta-annotation of the repo that carries `@Test` (the build runs it, but `check` finds a test by a written `@Test` and refuses it), a `@Test`
+that is not JUnit's (the import decides, a star import too), a private, static or non-void method, `@TestFactory` and `@TestTemplate` (their tests are made at run
+time, and a factory that makes none runs nothing and passes), an overloaded method name (Maven and Gradle select a test by name, so one id would run every
+overload, and the vintage engine reports a JUnit 4 overload with no name and adds it to every `#method` run of its class, so a JUnit 4 class with an overloaded
+test has no id at all), a JUnit 3 class with a non-public `test*()` method (JUnit 3 adds a failing `warning` test that joins every `#method` run), a public void `test*()` of a class whose base is outside the repo (it may be `junit.framework.TestCase`),
+a test a class inherits (an abstract base, an interface default method, a concrete class with a subclass: each runs once per subclass and `check`
+cannot name an inherited test), and a file ripple could not read completely. The rule behind it, as for Go: every caller `impact` reaches that
+runs in a test JVM without being called by a listed test is named. So it also holds a `@BeforeEach`, `@Before` and their kin (they run in every
+test of the class: pass the class, `file.java::CartTest`, to `check`), a constructor of a test class, a field initialiser or initialiser block of a
+class (in a test file: every test of it; in any other file: whenever a test loads the class), and any other symbol of a test source file that no listed
+test is known to call (a `@MethodSource` factory, an extension), and a symbol of a test source file with a call ripple could not resolve (a receiver
+ripple cannot type: an injected or mocked field of a type it does not read, a `var` from an unread class) whose name is the name of the symbol or of
+a caller `impact` reached: that call may reach the symbol, and no edge says so, so the entry names the call and the test.
+
+Not modelled, so assumed: a surefire or Gradle version the repo or the installed Maven does not pin (the default of Maven 3.9 or later is taken), an
+`@ExtendWith` extension that skips a test, JUnit platform properties, and that a test class instantiates. A test that reaches the symbol only through
+a class that extends a type from outside the repo is not reached at all (the call is unresolved: that is the call graph's recall gap). The ids are in
+the graph (`Graph.test_ids`, `Graph.tests_withheld`, which also marks each test source file), so the cache moved with this change.
 
 Java is read by tree-sitter too, as its own optional extra (`tree-sitter` and `tree-sitter-java`):
 
