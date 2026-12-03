@@ -158,7 +158,8 @@ def test_a_graph_the_rust_front_end_just_built_answers_callers_without_a_cache(w
 def test_impact_path_and_callees_work_across_crates_and_through_overrides(warehouse):
     impact = queries.impact(warehouse, "pricing-core/src/lib:quote")
     callers = {e["symbol"] for entries in impact["by_file"].values() for e in entries}
-    assert {"app/src/lib:run", "app/reports/stock:main", "app/tests/common:price_it", "app/tests/flow:flow"} <= callers
+    assert {"app/src/lib:run", "app/reports/stock:main", "app/tests/common:price_it"} <= callers
+    assert [t["node_id"] for t in impact["tests"]] == ["app/tests/flow.rs::flow", "app/tests/cart_flow.rs::cart_flow"]  # test functions are listed as tests, not as callers
     chain = queries.path(warehouse, "app/src/main:main", "pricing-core/src/rates:Rate::new")
     assert [hop["symbol"] for hop in chain["path"]] == [
         "app/src/main:main", "app/src/lib:run", "pricing-core/src/lib:quote", "pricing-core/src/rates:base_rate",

@@ -224,22 +224,25 @@ def test_a_hyphenated_target_is_selected_by_its_real_name():
 
 
 @needs_rust_parser
-def test_impact_lists_a_rust_test_as_a_caller_with_a_file_id_and_no_test_ids():
+def test_impact_lists_the_rust_tests_that_reach_a_symbol_under_the_file_ids_check_takes():
+    # a Rust repo used to have no collected tests: `tests` was empty and each test function was listed among the callers
     graph = load_repo(CRATES / "mixed").graph
     result = queries.impact(graph, "add")
-    assert result["tests"] == []
-    assert result["by_file"]["src/lib.rs"][0]["symbol"] == "src/lib:tests::same"
-    assert "tests/it:t_it" in [e["symbol"] for e in result["by_file"]["tests/it.rs"]]
+    assert [t["node_id"] for t in result["tests"]] == [
+        "src/lib.rs::tests::same", "src/lib.rs::tests::t_lib", "tests/it.rs::same", "tests/it.rs::t_it", "tests/other.rs::t_other",
+    ]
+    assert list(result["by_file"]) == ["src/main.rs"]  # the test functions are no longer callers to update
 
 
 @needs_rust_parser
 def test_the_ids_impact_emits_for_tests_run_the_test_they_name():
     repo = repo_of("mixed_all")
     graph = load_repo(CRATES / "mixed").graph
-    callers = [e["symbol"] for es in queries.impact(graph, "double")["by_file"].values() for e in es]
-    assert callers == ["src/util:tests::t_util"]
-    asked = normalize(repo, callers)
+    result = queries.impact(graph, "double")
+    assert result["by_file"] == {}
+    asked = [t["node_id"] for t in result["tests"]]
     assert asked == ["src/util.rs::tests::t_util"]
+    assert normalize(repo, asked) == asked  # already the file form: nothing to turn
     [run] = plan([space("mixed_all")], parse_wants(repo, asked), repo)
     assert run.names == ("util::tests::t_util",) and run.selectors == ["-p", "mixed", "--lib"]
 
