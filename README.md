@@ -319,19 +319,28 @@ its label (`TypeScript: 21 files`, `JavaScript: 1 file`).
 through one is unresolved with its reason, never an edge. That includes an ES import of a file that assigns
 `module.exports` or `exports.x` (Node gives it named exports), whose reason says the module is CommonJS.
 
-**An `import` the language rejects binds nothing, so no edge goes through its name.** An ESM `import` is valid only at the top level of a file.
-In a function or arrow body, a block, an `if` or a class static block every tool refuses it (Node 24, esbuild, rollup and tsc all stop on it),
-in every file kind, so a call through the name is unresolved ("not defined anywhere ripple can see"), never outside the repo. `import type` and
-`import { type T }` bind no value either (the call is a ReferenceError in Node, in esbuild's bundle and in tsc's emit): a call, `new`, tag or base
-class written with the name is unresolved, and the name still finds its class where a type is written (`let a: T`), as before. In a JavaScript
-file `import type` and a `type` name of `{ type T, v }` bind nothing (Flow and TypeScript spell them; `v` is bound as usual).
+**An `import` the language rejects binds its name to nothing known, so no edge goes through it and no outer or global name answers for it.** An ESM
+`import` is valid only at the top level of a file. In a function or arrow body, a block, an `if` or a class static block every tool refuses it (Node 24,
+esbuild, rollup and tsc all stop on it), in every file kind, so a call through the name is unresolved ("the receiver is named like a name that an
+`import` binds where the language rejects it"), never outside the repo and never the function or global of the same name outside: the name is bound
+where the import is written. Ripple calls an import misplaced only where the syntax tree proves the place: under an `ERROR` node, or in a file whose
+tree root is `ERROR` (valid files such as `await orig<typeof import('./x')>()` in a `vi.mock` do that), the import is read as written.
+
+**A type-only import is a type and never a value.** `import type { T }` and `import { type T }` hold no value, so a call, `new`, tag or base class written
+with the name is unresolved. For most of them that is the run: a ReferenceError in Node, in esbuild's bundle and in tsc's emit. Where a global has the same
+name (`import type { Request }` of an interface, then `new Request()`), TypeScript skips the alias and the global runs, which ripple does not know, so that
+answer is unresolved too, not "outside the repo". The name still finds its class wherever a type is written: an annotation (`let a: T`, a constructor
+parameter, a return type), `export { T }` and `export default T` through a barrel, `as U`, and in JavaScript (Flow) files as in TypeScript ones. A
+type-only export (`export type { T }`, `export { type T }`, a re-export of an `import type`) is kept for types, is no value for a call, and stops an
+`export *` from supplying the name. A name that some statement of the file also imports as a value, or declares (`var`, `let`, `function`), is not marked.
+
 At the top level the tools disagree for a file that Node's CommonJS loader reads, and the table in `tests/test_js_rejected_imports.py` holds each
 run. A `.cts` file, and a `.ts` file under `"type": "commonjs"`, keep the edge: tsc and esbuild compile the `import` to a `require`, which is what the
 extension is for. A `.js` file under `"type": "commonjs"` keeps it too, although Node alone rejects it (Node's syntax detection applies only when the
 `package.json` has no `type`): a bundler or tsc compiles such a file, as it does a React app with `import` and no `type`, and ripple cannot tell it from
-a file only Node runs, so the edge may be wrong where nothing compiles the file. A `.cjs` file is the exception, and its `import` is unresolved: the
-extension names the loader that rejects it, and no corpus tried holds one. That is a choice made for the cost of a lost edge, not a proof, because
-esbuild and tsc ran such a file.
+a file only Node runs, so the edge may be wrong where nothing compiles the file. A `.cjs` file is the exception, and its `import` is unresolved, also for
+a name that a global has (`import { fetch } from './t.mjs'`: esbuild and tsc run the repo's `fetch`, Node rejects the file): the extension names the loader
+that rejects it, and no corpus tried holds one. That is a choice made for the cost of a lost edge, not a proof, because esbuild and tsc ran such a file.
 
 **An edge to an instance method means the class's own body gives that method.** `new C().m()`, a call on a value that is known to be
 a `C`, and `this.m()` are an edge to `C.m` when the class body in the file ripple reads says nothing else about `m`. When the body does,
@@ -407,8 +416,8 @@ edge to `C.m`: the plain `C.prototype.m = f` written in another file is one of t
   subclass of `B`, so a field `m` of `D` is not seen from a call on a `B`). Their override of `m` is not an `override` edge.
 
 A class that declares `m()` and writes `m` on its own prototype in its own body gets the reason that says so: `'m' is declared as a method of C, and the
-class body also writes it on the class's own prototype (the constructor at main.js:3), which replaces the declared method when it runs`. A write to a name
-the class does not declare says `is not declared as a method of C`. Writes from outside the body stay the accepted limit above.
+class body also writes it on the class's own prototype (the constructor at main.js:3), which replaces the declared method when it runs`. A getter or setter of the name is said to be an accessor (a write to a getter alone throws, one to a
+setter calls it: nothing is replaced), and a name that is static or abstract, or not declared, says `is not declared by C as an instance method`. Writes from outside the body stay the accepted limit above.
 
 **Which file an import names** is the TypeScript compiler's answer where Node and the bundlers agree with it, and
 unresolved, with the reason, where they do not. The compiler tries every TypeScript extension (`.ts`, `.tsx`, then the

@@ -108,6 +108,10 @@ STATIC_AND_INSTANCE = "the receiver is a name that a static and an instance memb
 TYPE_DECLARED = "the receiver is named like an interface, type, enum or namespace declared here, which ripple does not follow"
 BLOCK_FUNCTION = "the receiver is named like a function declared in a block, which in code that is not strict is a variable of the function around it too"
 TYPE_ONLY_IMPORT = "the receiver is named like a name imported with `import type`, which is erased and holds no value at run time"
+REJECTED_IMPORT = (
+    "the receiver is named like a name that an `import` binds where the language rejects it (an ESM `import` is valid only at the top level of "
+    "a file, and Node's CommonJS loader rejects it in a `.cjs` file), so no call through it is known to run the imported function"
+)
 IMPORT_ALIAS = "the receiver is named like an import alias (`import a = N.M`) declared here, which ripple does not follow"
 REDECLARED = (
     "the receiver is a name that a class and another declaration both declare in the same block, function or file, which the language "
@@ -238,8 +242,9 @@ class _Frame(dict):
 #   wrapper         holds the declaration in another node, which `declaration_of` looks through (see HOLDERS)
 #   import          an import statement: its `import` clause binds names ripple follows (`import x = require()` is the same kind of node and binds none)
 #   alias           `import a = N.M`: the name belongs to the block it stands in (the namespace body, or the file) and holds what ripple does
-#                   not follow; at the top of the file it is left out of `_top_names`, as a `var` of a module name is (but not
-#                   one of `globalThis` and `global`, which no wrapper parameter has: they hide the global object, as a `var` does)
+#                   not follow; at the top of the file `_top_names` counts it for every name it tracks (a module name, `process`,
+#                   `globalThis`, `global`): tsc emits `var X = N.M`, so the name is the file's own variable, and a call through it is read
+#                   as one through a name declared here (IMPORT_ALIAS), never through the module's own objects
 #   none            binds no name that ripple reads: a control statement (the statements inside are read where they stand)
 STATEMENT_KINDS = {
     "export_statement": "wrapper",
@@ -691,6 +696,7 @@ class FileBuilder:
         self.titles: list[str] = []  # the describe() titles whose callbacks are being read
         self.rebinds_this = 0  # inside a function expression, which has a `this` of its own
         self.exports: list[tuple[str, str]] = []  # (exported name, local name), settled when the file is read
+        self.type_exported: set[str] = set()  # the names exported with `export type` or `{ type T }`: a type, never a value
         self.not_known: dict[str, str] = {}  # specifier -> why an import of it is not known to be a package or a file
         self._methods: dict = {}
         self.frames: list[_Frame] = []  # the names each enclosing block or function declares (see _push)
@@ -712,9 +718,14 @@ class FileBuilder:
         for name in self._redeclared(named(root)):  # the file's own names have no frame: see _pop for a block's and a function's
             self.module.names[name] = Binding("var", evidence=[unknown_ref(REDECLARED)])
         self._bind_top_values(named(root))
+        type_exports = set(self.type_exported)
         for exported, local in self.exports:
-            if local in self.module.names and local not in self.type_only:  # `export { T }` of a type-only import exports no value
+            if local in self.module.names:
                 self.module.exports[exported] = self.module.names[local]
+                if local in self.type_only:  # `export { T }` of a type-only import: a type, which a type position reads and a value does not
+                    type_exports.add(exported)
+        if type_exports:
+            self.module.type_exports = type_exports & set(self.module.exports)
 
     @property
     def scope(self) -> Scope:
@@ -896,11 +907,12 @@ class FileBuilder:
 
     def _top_names(self, root) -> set[str]:
         """The names of the module names (`exports`, `module`, `require`, `process`) that the file declares at its top level, wherever
-        in the file, as a value of its own: `let`, `const`, `function`, `class` and an import. What ripple binds for none of these is
-        left out on purpose, so a call through such a name stays unresolved: an `enum` or a `namespace` (a namespace of the name merges
-        with the module's own object where the file is CommonJS), an `import x = N.M`, an `interface`, a type alias, and everything after `declare`, which makes no value. A top-level `var` is left out as well: where the file is
-        CommonJS it redeclares the parameter Node runs the file with, so the name holds the module's own object until the assignment
-        runs, as it does for a bare assignment."""
+        in the file, as a value of its own: `let`, `const`, `function`, `class`, an import, and an `import x = N.M` (tsc emits `var x = N.M`,
+        so the name is the file's own variable and the call is unresolved because it is declared here). What ripple binds for none of these
+        is left out on purpose, so a call through such a name stays unresolved: an `enum` or a `namespace` (a namespace of the name merges
+        with the module's own object where the file is CommonJS), an `interface`, a type alias, and everything after `declare`, which makes
+        no value. A top-level `var` is left out as well: where the file is CommonJS it redeclares the parameter Node runs the file with, so
+        the name holds the module's own object until the assignment runs, as it does for a bare assignment."""
         found = set(self._declared_names(named(root), types=False))  # let, const, class, function, not the type-only declarations
         for node in named(root):
             if node.type != "import_statement" or any(c.type == "type" for c in node.children):
@@ -1252,37 +1264,38 @@ class FileBuilder:
     def visit_import_statement(self, node) -> None:
         required = self._require_clause(node)
         if required is not None:  # import x = require("m"): TypeScript emits `const x = require("m")`, so x is the module as `import * as x` is
-            if self._requires_here():  # in a .js file, a namespace, a block or a function body the language rejects it: no program runs, nothing is bound
-                name, source = required
+            name, source = required
+            if self._requires_here():
                 target, spec = self._target(source)
                 self._imported(name, target, None, spec)
+            else:  # in a .js file, a namespace, a block or a function body the language rejects it: no program runs, and the name is bound to nothing known
+                self.scope.bind(self._name(name), Binding("var", evidence=[unknown_ref(REJECTED_IMPORT)]))
             return
         source = field_of(node, "source")
         clause = next((c for c in node.named_children if c.type == "import_clause"), None)
         if source is None or clause is None:
             return  # `import "./side-effect"` binds nothing
-        if not self._import_binds(node):
+        if not self._import_runs(node):
+            for local, _ in self._imported_names(node):  # the name is bound here, to nothing known: no outer or global name fills the hole
+                self.scope.bind(self._name(local), Binding("var", evidence=[unknown_ref(REJECTED_IMPORT)]))
             return
         target, spec = self._target(source)
-        types = {local for local, is_type in self._imported_names(node) if is_type}
-        skip = types if self.js else set()  # JavaScript has no types: `import type` and `{ type T }` are a Flow or TypeScript form that binds no value
         for part in named(clause):
             if part.type == "identifier":  # import def from "m"
-                if text(part) not in skip:
-                    self._imported(text(part), target, "default", spec)
+                self._imported(text(part), target, "default", spec)
             elif part.type == "namespace_import":  # import * as ns from "m"
                 ns = next((c for c in named(part) if c.type == "identifier"), None)
-                if ns is not None and text(ns) not in skip:
+                if ns is not None:
                     self._imported(text(ns), target, None, spec)
             elif part.type == "named_imports":  # import { a, b as c, type D } from "m"
                 for item in named(part):
                     if item.type != "import_specifier":
                         continue
                     name, alias = field_of(item, "name"), field_of(item, "alias")
-                    if name is not None and text(alias or name) not in skip:
+                    if name is not None:
                         self._imported(text(alias or name), target, text(name), spec)
-        for local in types:
-            if local in self.type_only:  # a call or `new` of the name looks it up under this key (see `_name`): it holds no value
+        for local, is_type in self._imported_names(node):
+            if is_type and local in self.type_only:  # a call or `new` of the name looks it up under this key (see `_name`): it holds no value
                 self.module.bind(f"{local}#0", Binding("var", evidence=[unknown_ref(TYPE_ONLY_IMPORT)]))
 
     @staticmethod
@@ -1308,9 +1321,10 @@ class FileBuilder:
         """The names the file imports as types only at its top level and declares no value of anywhere else in it (a `function`, `class`, `let`,
         `const`, `var` or another import of the name is a conflict TypeScript reports, and the answer is then left as it was). A call, `new`, tag
         or base class written with such a name reads no value: `import type { f } from './f'; f()` is a ReferenceError in Node, in esbuild's
-        output and in tsc's (tsc says TS1361). A name in the position of a type (`let a: T`) still finds the class, as it did."""
-        if self.js:
-            return set()
+        output and in tsc's (tsc says TS1361), unless a global of that name exists (`import type { Request }` of an interface, then `new
+        Request()` runs the global: TypeScript skips an alias that holds no value), and that is not known here, so the answer is unresolved.
+        A name in the position of a type (`let a: T`, a re-export of the name, `export default T`) still finds the class, in JavaScript (Flow)
+        files as in TypeScript ones."""
         types: set[str] = set()
         values: set[str] = set()
         for node in named(root):
@@ -1320,18 +1334,28 @@ class FileBuilder:
         declared = set(self._declared_names(named(root), types=False)) | set(self._var_names(root, namespaces=False))
         return types - values - declared
 
-    def _import_binds(self, node) -> bool:
-        """Whether an ESM `import` binds its names to a value that runs. The runs behind each rule are in tests/test_js_rejected_imports.py.
+    def _import_runs(self, node) -> bool:
+        """Whether an ESM `import` is where the language accepts it, so its names are bound as written. The runs behind each rule are in
+        tests/test_js_rejected_imports.py.
           - Anywhere but the top level of the file (a function or method body, a block, an `if`, a class static block, a namespace): every
             tool refuses it, in a `.js`, `.mjs`, `.cjs`, `.ts`, `.mts` and `.cts` file alike (Node, esbuild, rollup and tsc all stop on it).
-          - In a JavaScript file `import type` and `import { type T }` are a SyntaxError to Node, esbuild and rollup, and tsc (TS8006) elides the
-            names: they bind no value (see `visit_import_statement`), and the names beside a `type` one in `{ type T, v }` are bound as before.
+            Only where the tree proves the place: under an `ERROR` node, or in a tree whose root is `ERROR`, the grammar has lost the structure
+            of a file that may be valid (`await orig<typeof import('./x')>()` does that), and the import is read as it was.
           - At the top level of a `.cjs` file: Node's CommonJS loader rejects `import`. esbuild, rollup and tsc accept it, so this is a choice of
             unresolved over an edge that only a build step makes true, not a proof (none of the js corpora holds such a file). A `.js` file
             under `"type": "commonjs"` is the same case for Node and keeps its edge: bundlers and tsc compile it, as they do the ordinary
             React app that has `import` and no `type`."""
         parent = node.parent
-        return parent is not None and parent.type == "program" and not self.file.endswith(".cjs")
+        if parent is None:
+            return True
+        ancestor = parent
+        while ancestor.parent is not None:  # every node above the import but the root, which holds the whole file's errors
+            if ancestor.has_error:
+                return True
+            ancestor = ancestor.parent
+        if node.has_error or ancestor.type == "ERROR":
+            return True
+        return parent.type == "program" and not self.file.endswith(".cjs")
 
     def visit_export_statement(self, node) -> None:
         source = field_of(node, "source")
@@ -1368,16 +1392,20 @@ class FileBuilder:
             return
         clause = next((c for c in named(node) if c.type == "export_clause"), None)
         namespace = next((c for c in named(node) if c.type == "namespace_export"), None)
-        if is_type:
-            return  # `export type { T }` adds no value
+        if is_type and namespace is None and clause is None:
+            return  # `export type * from './x'`
+        if is_type and namespace is not None:
+            return  # `export type * as ns from './x'`
         if source is not None:
             target, spec = self._target(source)
             if clause is not None:  # export { a, b as c } from "m"
                 for item in named(clause):
                     name, alias = field_of(item, "name"), field_of(item, "alias")
-                    if item.type != "export_specifier" or name is None or any(c.type == "type" for c in item.children):
+                    if item.type != "export_specifier" or name is None:
                         continue
                     exported = text(alias or name)
+                    if is_type or any(c.type == "type" for c in item.children):
+                        self.type_exported.add(exported)  # it stops an `export *` from supplying the name, and holds no value
                     if target is None:
                         self.module.exports[exported] = Binding("var", evidence=[self._bad_import(spec)])
                     else:
@@ -1397,8 +1425,10 @@ class FileBuilder:
         elif clause is not None:  # export { a, b as c }
             for item in named(clause):
                 name, alias = field_of(item, "name"), field_of(item, "alias")
-                if item.type == "export_specifier" and name is not None and not any(c.type == "type" for c in item.children):
+                if item.type == "export_specifier" and name is not None:
                     self.exports.append((text(alias or name), text(name)))
+                    if is_type or any(c.type == "type" for c in item.children):
+                        self.type_exported.add(text(alias or name))
 
     def _declare(self, node) -> list[str]:
         """Visit a declaration and return the names it declares (what `export` exports)."""
@@ -1714,13 +1744,11 @@ class FileBuilder:
             pending = []
         facts = getattr(scope, "instance_facts", None)
         if facts is not None and facts.proto:  # the names the body writes on its own prototype that it also declares (the write may come before the method)
-            facts.proto_declared |= {
-                key
-                for m in members
-                if m.type == "method_definition" and "static" not in {c.type for c in m.children}
-                for key in [self._member_key(m)]
-                if key in facts.proto and key != "constructor"
-            }
+            for m in members:
+                kids = {c.type for c in m.children}
+                key = self._member_key(m) if m.type == "method_definition" and "static" not in kids else None
+                if key in facts.proto and key != "constructor":
+                    (facts.proto_accessor if kids & {"get", "set"} else facts.proto_declared).add(key)
         self.stack.pop()
 
     def _member(self, member, cls: Scope, decorators: list) -> None:
