@@ -1082,7 +1082,7 @@ mod other { pub fn h() {} }
     #[test] fn method_named_g() { let v = make(); v.g(); }
     #[test] fn bare_g() { g(); }
     #[test] fn bare_h() { h(); }
-    #[test] fn local_f() { let f = || 1; f(); }
+    #[test] fn element_f() { let fs = [|| 1]; fs[0](); }
     #[test] fn unrelated() { let v = make(); v.other(); }
 }
 """
@@ -1092,7 +1092,7 @@ mod other { pub fn h() {} }
 @pytest.mark.parametrize(
     ("symbol", "expected"),
     [
-        ("f", []),  # a method call is no call of a function, and a name bound in the test is no repo function
+        ("f", []),  # a method call is no call of a function, and the call of an element is no call of a repo function
         ("src/lib:S::g", ["tests::method_named_g"]),  # a method call may run a method; a bare `g()` never runs an associated function
         ("src/lib:other::h", ["tests::bare_h"]),  # a bare name may run a function
     ],
@@ -1473,13 +1473,14 @@ def test_a_function_in_the_files_of_a_harness_false_program_that_nothing_calls_n
         {
             "Cargo.toml": manifest("p", '\n[[example]]\nname = "e"\nharness = false\ntest = true\n'),
             "src/lib.rs": f"{SYMBOL}\n",
-            "examples/e/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for run in table { run(); } }\n",
+            "examples/e/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for case in table { case(); } }\n",
             "examples/e/helper.rs": "pub fn run() { assert_eq!(p::f(), 1); }\n",
         }
     )
     result = queries.impact(build_graph(repo, RUST), "f")
     [entry] = [e for e in result["tests_not_listed"] if e["file"] == "examples/e/helper.rs"]
-    assert "part of the program of `examples/e/main.rs`" in entry["reason"] and "harness = false" in entry["reason"]
+    assert "a module of the program of `examples/e/main.rs`" in entry["reason"] and "harness = false" in entry["reason"]
+    assert "run the program with `check examples/e/main.rs`" in entry["reason"]
 
 
 @needs_rust_parser
@@ -1584,7 +1585,7 @@ def test_a_function_of_a_bench_program_with_harness_false_says_to_run_every_test
         {
             "Cargo.toml": manifest("p", '\n[[bench]]\nname = "c"\npath = "benches/c/main.rs"\nharness = false\ntest = true\n'),
             "src/lib.rs": f"{SYMBOL}\n",
-            "benches/c/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for run in table { run(); } }\n",
+            "benches/c/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for case in table { case(); } }\n",
             "benches/c/helper.rs": "pub fn run() { assert_eq!(p::f(), 1); }\n",
         }
     )
@@ -1690,11 +1691,11 @@ def test_a_function_with_an_unresolved_call_that_cannot_be_the_symbol_does_not_n
     repo = make_repo(
         {
             "Cargo.toml": manifest("w"),
-            "src/lib.rs": f"{SYMBOL}\npub struct S;\npub fn mk() -> S {{ S }}\nfn helper() {{ let v = mk(); v.f(); let f = || 1; f(); }}\n#[test] fn t() {{ helper(); }}\n",
+            "src/lib.rs": f"{SYMBOL}\npub struct S;\npub fn mk() -> S {{ S }}\nfn helper() {{ let v = mk(); v.f(); let fs = [|| 1]; fs[0](); }}\n#[test] fn t() {{ helper(); }}\n",
         }
     )
     result = queries.impact(build_graph(repo, RUST), "f")
-    assert "tests_not_listed" not in result  # a method call against a function, and a local value
+    assert "tests_not_listed" not in result  # a method call against a function, and the call of an element's value
 
 
 @needs_rust_parser
@@ -1826,3 +1827,292 @@ def test_a_test_with_a_call_of_its_own_ripple_could_not_resolve_is_named_at_that
     )
     [entry] = queries.impact(build_graph(repo, RUST), "f")["tests_not_listed"]
     assert entry["reason"].startswith("calls `v.go`")
+
+
+# ---- round 4: the second review ------------------------------------------------------------------------------------
+#
+# What a call may be left out for, the one list of limits, and the commands `impact` prints. Each case below failed on the branch before this section
+# (b29633d), measured with `f` broken: the test cargo fails is in a list now, or its limit is said.
+
+RULE_LET = {
+    "Cargo.toml": manifest("rl"),
+    "src/lib.rs": f"""\
+        {SYMBOL}
+        pub fn load() -> i32 {{ f() }}
+        pub fn w() -> i32 {{ f() }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn t_same() {{ let load = load(); assert_eq!(load, 1); }}
+            #[test] fn t_inner() {{ assert_eq!(w(), 1); {{ let w = 5; assert_eq!(w, 5); }} }}
+            #[test] fn t_closure() {{ let g = || 1; assert_eq!(g(), 1); }}
+        }}
+        """,
+    "tests/direct.rs": "use rl::f;\n#[test] fn t_letf() { let f = f(); assert_eq!(f, 1); }\n",
+}
+
+
+@needs_rust_parser
+def test_a_call_of_a_name_the_function_also_binds_is_named_because_the_binding_may_not_be_in_effect_at_the_call(make_repo):
+    """`let x = x();` calls the function x: the `let` takes effect after its own initializer. The graph holds no order of bindings, so a call of a name
+    some `let` binds is looked up like any other (cargo: t_same, t_inner and t_letf all fail with `f` broken). A closure no repo name is called is not named."""
+    result = queries.impact(build_graph(make_repo(RULE_LET), RUST), "f", limit=1000)
+    got = named(result)
+    assert {"tests::t_same", "tests::t_inner", "t_letf"} <= set(got), sorted(got)
+    assert "tests::t_closure" not in got  # `g` is the name of no function that reaches the symbol
+    assert "ripple does not know whether that binding is in effect at the call" in got["tests::t_same"]["reason"]
+
+
+RULE_SPELLINGS = {
+    "Cargo.toml": manifest("rs"),
+    "src/lib.rs": f"""\
+        {SYMBOL}
+        pub struct Q;
+        impl Q {{ pub fn r#type(&self) -> i32 {{ f() }} }}
+        pub fn w32() -> i32 {{ f() }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn t_rawm() {{ let q = Q; assert_eq!(q.r#type(), 1); }}
+            #[test] fn t_paren() {{ assert_eq!((w32)(), 1); }}
+            #[test] fn t_deref() {{ let p = &|| 1; assert_eq!((*p)(), 1); }}
+            #[test] fn t_field() {{ let t = (|| 1,); assert_eq!((t.0)(), 1); }}
+        }}
+        """,
+}
+
+
+@needs_rust_parser
+def test_a_raw_method_name_and_a_parenthesised_path_are_calls_of_that_name_and_the_value_of_an_expression_is_not(make_repo):
+    got = named(queries.impact(build_graph(make_repo(RULE_SPELLINGS), RUST), "src/lib:w32", limit=1000))
+    assert "tests::t_paren" in got, sorted(got)
+    assert "tests::t_deref" not in got and "tests::t_field" not in got  # `(*p)` and `(t.0)` are values of expressions, not paths
+    got = named(queries.impact(build_graph(make_repo(RULE_SPELLINGS), RUST), "src/lib:Q::type", limit=1000))
+    assert "tests::t_rawm" in got, sorted(got)  # `q.r#type()` runs the method `type`: the compiler drops the `r#`
+
+
+WALK = {
+    "Cargo.toml": manifest("wk"),
+    "src/lib.rs": f"""\
+        {SYMBOL}
+        pub fn c1() -> i32 {{ f() }}
+        pub fn c2() -> i32 {{ c1() }}
+        pub fn c3() -> i32 {{ c2() }}
+        pub fn c4() -> i32 {{ c3() }}
+        pub struct Z;
+        impl Z {{ pub fn far(&self) -> i32 {{ c4() }} pub fn near(&self) -> i32 {{ f() }} }}
+        pub fn helper_near(v: &[Z], on: bool) -> i32 {{ if on {{ v.iter().map(|z| z.near()).sum() }} else {{ 1 }} }}
+        pub fn helper_far(v: &[Z]) -> i32 {{ v.iter().map(|z| z.far()).sum() }}
+        pub fn m1(v: &[Z]) -> i32 {{ helper_far(v) }}
+        pub fn n1(v: &[Z]) -> i32 {{ helper_near(v, false) }}
+        pub fn n2(v: &[Z]) -> i32 {{ n1(v) }}
+        pub fn n3(v: &[Z]) -> i32 {{ n2(v) }}
+        pub fn n4(v: &[Z]) -> i32 {{ n3(v) }}
+        pub fn n5(v: &[Z]) -> i32 {{ n4(v) * m1(v) }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn t_both() {{ assert_eq!(n5(&[Z]), 1) }}
+            #[test] fn t_far() {{ assert_eq!(m1(&[Z]), 1) }}
+        }}
+        """,
+}
+
+
+@needs_rust_parser
+def test_a_test_beyond_the_walk_of_one_helper_but_within_it_of_another_is_named_by_the_route_that_reaches_it(make_repo):
+    """`t_both` is 6 calls from `helper_near` (n5, n4, n3, n2, n1, helper_near) and 3 from `helper_far` (n5, m1, helper_far). `helper_near` is nearer to the
+    symbol, so its route reaches n5 first, with its 5 calls used up: the walk must visit n5 again by the route with fewer calls (`t_both` fails in cargo)."""
+    result = queries.impact(build_graph(make_repo(WALK), RUST), "f", limit=1000)
+    got = named(result)
+    assert {"tests::t_both", "tests::t_far"} <= set(got), sorted(got)
+    assert "3 calls of the repo lead from it to `src/lib:helper_far`" in got["tests::t_both"]["reason"]
+
+
+@needs_rust_parser
+def test_the_counted_line_says_how_many_of_its_tests_have_no_id_and_that_a_bare_check_does_not_run_some_of_those(make_repo):
+    from ripple import rs_tests
+
+    plain = "".join(f"    #[test] fn u{i}() {{ m!(f()); }}\n" for i in range(rs_tests.CAP))
+    ignored = "    #[test] #[ignore] fn iu0() { m!(f()); }\n    #[test] #[ignore] fn iu1() { m!(f()); }\n"
+    macro = "    macro_rules! m { ($e:expr) => { $e } }\n"
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[cfg(test)] mod tests {{\n    use super::*;\n{macro}{plain}{ignored}}}\n"})
+    result = queries.impact(build_graph(repo, RUST), "f", limit=1000)
+    [entry] = result["tests_not_listed"]
+    assert f"{rs_tests.CAP + 2} tests and functions of test binaries" in entry["symbol"]
+    assert "2 of them have no id, and a bare `check` does not run some of those" in entry["reason"]
+    assert "`#[ignore]`d" in entry["reason"]
+    repo2 = make_repo({"Cargo.toml": manifest("y"), "src/lib.rs": f"{SYMBOL}\n#[cfg(test)] mod tests {{\n    use super::*;\n{macro}{plain}    #[test] fn one_more() {{ m!(f()); }}\n}}\n"})
+    [entry2] = queries.impact(build_graph(repo2, RUST), "f", limit=1000)["tests_not_listed"]
+    assert "have no id" not in entry2["reason"]  # every one of them has an id: a bare `check` runs all
+
+
+COMMON = {
+    "Cargo.toml": manifest("cm"),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/common/mod.rs": "pub fn chk() { assert_eq!(cm::f(), 1); }\n",
+    "tests/z.rs": "mod common;\n#[test] fn t_common() { let c = [common::chk as fn()]; for f in c { f() } }\n",
+}
+
+
+@needs_rust_parser
+def test_a_file_below_tests_that_holds_no_test_with_an_id_is_not_told_to_run_by_itself_but_every_test_is(make_repo):
+    """`check tests/common/mod.rs` fails: "no test is listed below the module common". It is a module the test files declare with `mod common;`."""
+    result = queries.impact(build_graph(make_repo(COMMON), RUST), "f", limit=1000)
+    [entry] = [e for e in result["tests_not_listed"] if e["file"] == "tests/common/mod.rs"]
+    assert "run every test (`check` with no arguments)" in entry["reason"]
+    assert "check tests/common/mod.rs" not in entry["reason"]
+    assert "holds test code and no test with an id" in entry["reason"]
+
+
+HARNESS_DIR = {
+    "Cargo.toml": manifest("hd", '\n[[test]]\nname = "own"\npath = "tests/own.rs"\nharness = false\n'),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/own.rs": "mod shared;\nfn main() { let table: [fn(); 1] = [shared::helper]; for case in table { case(); } }\n",
+    "tests/shared/mod.rs": "pub fn helper() { assert_eq!(hd::f(), 1); }\n",
+}
+
+
+@needs_rust_parser
+def test_a_file_that_may_be_a_module_of_a_harness_false_program_is_told_to_run_the_program_and_with_two_programs_every_test(make_repo):
+    one = queries.impact(build_graph(make_repo(HARNESS_DIR), RUST), "f", limit=1000)
+    [entry] = [e for e in one["tests_not_listed"] if e["file"] == "tests/shared/mod.rs"]
+    assert "run the program with `check tests/own.rs`" in entry["reason"] and "check tests/shared/mod.rs" not in entry["reason"]
+    two = {**HARNESS_DIR, "Cargo.toml": manifest("hd", '\n[[test]]\nname = "own"\npath = "tests/own.rs"\nharness = false\n[[test]]\nname = "own2"\npath = "tests/own2.rs"\nharness = false\n'), "tests/own2.rs": "fn main() {}\n"}
+    result = queries.impact(build_graph(make_repo(two), RUST), "f", limit=1000)
+    [entry] = [e for e in result["tests_not_listed"] if e["file"] == "tests/shared/mod.rs"]
+    assert "run every test (`check` with no arguments)" in entry["reason"] and "check tests/own" not in entry["reason"].split("run every test")[-1]
+
+
+UNRESOLVED_HELD = {
+    "Cargo.toml": manifest("uh"),
+    "src/lib.rs": f"{SYMBOL}\n",
+    "tests/common/mod.rs": "pub struct Fx;\nimpl Fx { pub fn new() -> Fx { chk(); Fx } pub fn m(&self) { chk() } }\npub fn chk() { assert_eq!(uh::f(), 1); }\n",
+    "tests/a.rs": "mod common;\n#[test] fn ta2() { let x = common::Fx::new(); x.m(); }\n",
+}
+
+
+@needs_rust_parser
+def test_a_function_a_listed_test_may_call_through_a_call_ripple_could_not_resolve_is_not_said_to_be_uncalled(make_repo):
+    """`ta2` is listed (it reaches `chk` through `Fx::new`) and holds the call `x.m`, which ripple cannot resolve: it may be `Fx::m`, so no entry may say that
+    no listed test holds a call of that name."""
+    result = queries.impact(build_graph(make_repo(UNRESOLVED_HELD), RUST), "f", limit=1000)
+    assert [t["node_id"] for t in result["tests"]] == ["tests/a.rs::ta2"]
+    said = [e for e in result.get("tests_not_listed", []) if "hold a call of its name" in e["reason"]]
+    assert [e["symbol"] for e in said] == [], said
+
+
+# ---- the limits, once ------------------------------------------------------------------------------------------------
+
+LIMIT_KEYS = (
+    "doc tests", "macro_rules!", "include!", "used as a value", "imported from another file", "implicit calls", "starts the crate's binary",
+    "one-round", "renamed imports",
+)
+
+
+def test_the_limits_of_what_impact_names_for_rust_are_one_list_of_nine_that_the_readme_and_the_server_each_say_whole(tmp_path):
+    import sys
+
+    from conftest import FIXTURES
+    from stdio_client import StdioClient
+
+    from ripple import rs_tests, server
+
+    assert len(rs_tests.LIMITS) == len(LIMIT_KEYS) == 9
+    for key in LIMIT_KEYS:
+        assert sum(key in item for item in rs_tests.LIMITS) == 1, key
+    sentence = rs_tests.RUST_LIMITS
+    assert all(item in sentence for item in rs_tests.LIMITS) and "depth asked" in sentence and sentence.startswith("A Rust test") and sentence.endswith("depth asked.") and "\n" not in sentence  # one sentence
+    assert sentence in server.INSTRUCTIONS
+    client = StdioClient([sys.executable, "-m", "ripple", "serve", "--repo", str(FIXTURES / "shop")], env={"RIPPLE_CACHE_DIR": str(tmp_path)})
+    try:
+        client.initialize()
+        tools = {t["name"]: t for t in client.request("tools/list")["result"]["tools"]}
+    finally:
+        assert client.close() == 0
+    assert sentence in tools["impact"]["description"]
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    section = readme[readme.index("**Rust tests in `impact`.**") : readme.index("**`check` for Rust**")]
+    for key in LIMIT_KEYS:
+        assert key in section, key
+
+
+@needs_rust_parser
+def test_the_cli_prints_the_list_of_limits_after_a_rust_answer_and_after_no_other(make_repo):
+    from ripple import rs_tests
+    from ripple.profile import PYTHON
+
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[test] fn t() {{ assert_eq!(f(), 1); }}\n"})
+    assert rs_tests.RUST_LIMITS in format_impact(queries.impact(build_graph(repo, RUST), "f"))
+    python = make_repo({"a.py": "def f():\n    return 1\n\n\ndef test_f():\n    assert f() == 1\n"})
+    assert rs_tests.RUST_LIMITS not in format_impact(queries.impact(build_graph(python, PYTHON), "f"))
+
+
+# What stays unnamed is asserted as unnamed only by a strict xfail: the day one of these is fixed, the mark must go (and the list above with it).
+LIMIT_CASES = {
+    "macro_body": (
+        {"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\npub fn w2() -> i32 {{ f() }}\n#[cfg(test)] mod tests {{ use super::*;\n macro_rules! check {{ () => {{ assert_eq!(w2(), 1) }} }}\n #[test] fn t_mdef() {{ check!() }}\n}}\n"},
+        "t_mdef",
+    ),
+    "renamed_import": (
+        {"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\npub fn w1() -> i32 {{ f() }}\n#[cfg(test)] mod tests {{ use super::w1 as zed;\n #[test] #[serial] fn t_ren() {{ assert_eq!(zed(), 1) }}\n}}\n"},
+        "t_ren",
+    ),
+    "implicit_drop": (
+        {"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\npub struct D;\nimpl Drop for D {{ fn drop(&mut self) {{ f(); }} }}\n#[cfg(test)] mod tests {{ use super::*;\n #[test] fn t_drop() {{ let _d = D; }}\n}}\n"},
+        "t_drop",
+    ),
+    "binary": (
+        {"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n", "src/main.rs": "fn main() { std::process::exit(x::f() - 1) }\n", "tests/cli.rs": 'use std::process::Command;\n#[test] fn t_proc() { assert!(Command::new(env!("CARGO_BIN_EXE_x")).status().unwrap().success()) }\n'},
+        "t_proc",
+    ),
+}
+
+
+@needs_rust_parser
+@pytest.mark.parametrize("case", [pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=f"KNOWN-WRONG: {name} is a stated limit (README, Rust tests in impact)")) for name in LIMIT_CASES])
+def test_a_test_that_reaches_the_symbol_through_a_stated_limit_is_named_anyway(make_repo, case):
+    files, test = LIMIT_CASES[case]
+    result = queries.impact(build_graph(make_repo(files), RUST), "f", limit=1000)
+    names = {t["symbol"].split(":", 1)[1].split("::")[-1] for t in result["tests"]} | {e["symbol"].split(":", 1)[1].split("::")[-1] for e in result.get("tests_not_listed", [])}
+    assert test in names
+
+
+@needs_rust_parser
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a main a `harness = false` target imports from another file (`use im::main;`) is no function in the target's root, so no program is named")
+def test_the_program_of_a_harness_false_target_whose_main_is_imported_is_named(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x", '\n[[test]]\nname = "top"\npath = "top.rs"\nharness = false\n'),
+            "src/lib.rs": f"{SYMBOL}\npub fn w() -> i32 {{ f() }}\n",
+            "top.rs": '#[path = "top_impl.rs"] mod im;\nuse im::main;\n',
+            "top_impl.rs": "pub fn main() { assert_eq!(x::w(), 1) }\n",
+        }
+    )
+    assert "top.rs" in files_named(queries.impact(build_graph(repo, RUST), "f", limit=1000))
+
+
+# ---- the commands impact prints, run on intact code ----------------------------------------------------------------
+
+PRINTED = {"Cargo.toml": '[workspace]\nmembers = ["cm", "hd"]\nresolver = "2"\n', **own_name(cm=COMMON, hd=HARNESS_DIR)}
+
+
+def commands_in(reason: str) -> list[str]:
+    found = [m[1] for m in re.finditer(r"`check ([^`\s][^`]*)`", reason)] + [m[1] for m in re.finditer(r"Pass its file \(([^)]+)\) to `check`", reason)]
+    return found + ([""] if "`check` with no arguments" in reason else [])
+
+
+@needs_rust_parser
+@needs_cargo
+def test_every_command_impact_prints_for_the_shapes_of_the_second_review_passes_on_intact_code_and_fails_when_the_symbol_is_broken(cargo_env, make_repo, monkeypatch):
+    repo = make_repo(PRINTED)
+    graph = build_graph(repo, RUST)
+    seen = []
+    for symbol in ("cm/src/lib:f_cm", "hd/src/lib:f_hd"):
+        for entry in queries.impact(graph, symbol, limit=1000).get("tests_not_listed", []):
+            seen += [(c, entry["symbol"]) for c in commands_in(entry["reason"])]
+    assert len(seen) >= 2, seen  # not vacuous: the shared module and the program each print one
+    for command, who in seen:
+        monkeypatch.delenv("BRK", raising=False)
+        ok = run_check(repo, tests=[command] if command else [], profile=RUST, timeout=300)
+        assert ok["passed"] is True and not ok["problems"], (command, who, ok["problems"])
+        monkeypatch.setenv("BRK", "1")
+        broken = run_check(repo, tests=[command] if command else [], profile=RUST, timeout=300)
+        assert broken["passed"] is False, (command, who)  # the command does run what reaches the symbol

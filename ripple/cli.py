@@ -40,6 +40,7 @@ from .languages import (
     with_warnings,
 )
 from .registry import LANGUAGES, default_language, join
+from .rs_tests import RUST_LIMITS
 
 MORE = "  ... and {n} more {what} not listed; raise --limit to see them"
 PARTIAL_EXIT = 3
@@ -248,6 +249,8 @@ def format_impact(result: dict) -> str:
         lines += [f"  {t['symbol']}  {t['file']}:{t['line']}  {t['reason']}" for t in result["tests_not_listed"]]
     if result.get("tests_not_listed_omitted"):
         lines.append(MORE.format(n=result["tests_not_listed_omitted"], what="tests without an id"))
+    if any(file.endswith(".rs") for file in result["by_file"]) or any(".rs::" in t["node_id"] for t in result["tests"]):
+        lines.append(RUST_LIMITS)  # the lists above are not complete for Rust: this says where
     if result["more_beyond_depth"]:
         lines.append("more callers exist beyond this depth; raise --depth to see them")
     if result["possible_missed_callers"]:

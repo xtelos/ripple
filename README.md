@@ -1215,8 +1215,7 @@ against the real toolchain (`tests/test_rs_impact_tests.py`, a workspace of fixt
   macro keeps the name libtest shows while another writes the test under a new one (`tests/test_rs_impact_tests.py` builds both).
   This is where the cost is on a repo that tests with tokio. A test a `macro_rules!` or `proptest!` writes is no function in any
   file: it is not a symbol, so it is neither listed nor named (a call in it that ripple cannot read shows under
-  `possible_missed_callers`). Doc tests are not read either: a doc test is a code block in a comment. Nor is a test in a file another
-  file pulls in with `include!` (no `mod` reaches it, so no crate reads it: `graph.unread` lists the file, and `impact` says nothing of it).
+  `possible_missed_callers`). What `impact` cannot name at all is one list, below.
 - The target must be a lib, bin or test target with no `test = false` and no `harness = false` whose `required-features` are on by default
   (an optional dependency that `default` names is a feature that is on), or an example whose table sets `test = true` (`cargo test`
   builds the other examples and runs none of their tests). A bench is run by `cargo test` only when its table sets `test = true`: a bare
@@ -1247,32 +1246,71 @@ test target (1467 of 1467); nothing was built.
 Where no edge proves that a test reaches the symbol, `tests_not_listed` also names what may, with the reason:
 
 - a test (one with an id, or withheld), or a function that only a test binary holds, with a call ripple could not resolve whose last name is
-  the symbol's or a reached caller's (`wrapper()` under `#[serial]`, a call in a macro of the file): the entry gives the call site, why
-  ripple could not resolve it and, for a test, its id or why it has none. A call that cannot be the symbol is left out: one the source shows is
-  of a local value, of a field or element that holds a closure, or of a const or static, a method call against a function, and a bare
-  name against an associated function (`Type::name` and `Self::name` are not bare). The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in a crate that cannot see the
-  symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are and to run every test.
+  the symbol's or a reached caller's (`wrapper()` under `#[serial]`, a call in the arguments of a macro of the file): the entry gives the call
+  site, why ripple could not resolve it and, for a test, its id or why it has none. A call is left out only where the call itself proves it is no
+  function of the repo: the value of an expression (`fs[0]()`, `(self.f)()`, `f()()`), a const or a static, a method call against a function,
+  and a bare name against an associated function (`Type::name` and `Self::name` are not bare). A name that a `let`, a parameter or a closure of
+  the function binds proves nothing: `let x = x();` calls the function `x` (the `let` takes effect after its own initializer, and the graph
+  holds no order of bindings), so such a call is named, and its entry says the binding may not be in effect there. `(w)()` is the call of `w`,
+  and `q.r#type()` the call of `type`. The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in
+  a crate that cannot see the symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are, how many
+  of those have no id (a bare `check` does not run some of those: an `#[ignore]`d test, a package outside the workspace) and to run every test.
 - a test (one with an id, or withheld) that reaches, by edges and up to 5 calls of the repo, a function with such a call, whatever the
   function is (`fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`; the helper may be in another crate): the entry
-  names the helper, the call site and how many calls lead to it. The search is one round: the name of a function with such a call does
-  not join the names looked for, so a test that reaches the symbol only through a function whose call is of that name is not named
-  (joining them names the whole suite: on rs-ripgrep 36 of 50 symbols, a median of 519 tests).
+  names the helper, the call site and how many calls lead to it. A function is visited again by a route with fewer calls behind it though a
+  longer total, so a route that used its 5 calls up does not hide a test that is 3 calls from another helper. The search is one round: the
+  name of a function with such a call does not join the names looked for, so a test that reaches the symbol only through a function whose call
+  is of that name is not named (joining them names the whole suite: on rs-ripgrep 36 of 50 symbols, a median of 519 tests).
 - a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
-  name that ripple could not resolve (a suite driven through `dyn` or a generic, a table of function pointers, a macro of the file, an
-  `.init_array` static, the program of a `harness = false` target): the entry names the file to pass to `check`. The graph holds no manifest,
-  so a test binary is read off the path and the ids: a path with a `tests` directory (or a `tests.rs`), the program of a `harness = false`
-  target (its root file and the files in its directory, but for a program rooted in `src`, whose modules lie among the library's: only its
-  root file), an inline module that holds a test. A helper in a file of another name that only a `#[cfg(test)] mod` reaches is not named.
+  name that ripple could not resolve (a listed test's call `x.m()` counts: it may be `Fx::m`) (a suite driven through `dyn` or a generic,
+  a table of function pointers, a macro of the file, an `.init_array` static, the program of a `harness = false` target): the entry says
+  what to run, and what it says works. The graph holds no manifest, so a test binary is read off the path and the ids: a path with a `tests`
+  directory (or a `tests.rs`), the program of a `harness = false` target (its root file, and the files in its directory, but for a program
+  rooted in `src`, whose modules lie among the library's: only its root file), an inline module that holds a test. `check FILE` runs a test
+  only where the file holds a test that has an id, so: that file is named to `check`; a file below `tests/` that holds none (a module the
+  test files declare with `mod common;`) is answered with every test (`check` with no arguments); a file in the directory of a
+  `harness = false` program (it may be that program's module, and `check` takes no module of a program) with the program's root file, or
+  with every test when several programs lie there, and a bench target with every test, since `check` takes no file in one. A helper in a file
+  of another name that only a `#[cfg(test)] mod` reaches is not named.
 
-Not named: a test that takes the symbol as a value (`let p = f;`) and calls it through the value, and a test in an `include!`d file (the
-graph has no record of either), and a test that reaches the symbol only through a function whose unresolved call is of the name of
-another such function (the one-round limit above).
+What `impact` cannot name for Rust, once (the server's instructions, the `impact` tool text and the CLI print the same list, and
+`tests/test_rs_impact_tests.py` pins them against each other and against this section). A test that reaches the symbol through one of these is
+in no list, and cargo fails it when the symbol is broken:
+
+- doc tests: a doc test is a code block in a comment, no function in any file.
+- tests written by, or calls made inside, a `macro_rules!`: a test a macro writes is no function in any file, and a call written in the body of
+  a macro (`macro_rules! check { () => { w2() } }` and `#[test] fn t() { check!() }`, or an exported `m2b!()` that expands to `$crate::w2b()`)
+  is not read, because the graph holds no macro bodies. A call written in the arguments of an invocation is read, and named.
+- `include!`d files: no `mod` reaches the file, so no crate reads it (`graph.unread` lists it).
+- a function used as a value and called through the value (`let p = f;`, `[f as fn()]`, `.map(f)`, `const C: fn() -> i32 = f;`, a table): that
+  is neither an edge nor a call. A reached function nothing is known to call, in a test binary, has its file named (the third rule above); one a
+  listed test calls by name does not make a test that reaches it through a table named.
+- a `main` imported from another file (`use im::main;` in a `harness = false` target): the target's root holds no `main`, so no program is named.
+- implicit calls: an operator (`Add`), `Drop`, `Display` through `format!` or `to_string`, `?` through `From`, `.into()`, `.parse()`, `for` and
+  `.sum()` (`Iterator::next`), a derived `Default`, the initializer of a `LazyLock`, a `thread_local!` or another lazy static. There is no call
+  site, so no edge; a static in a file of a test binary has its file named when its function is reached and nothing calls it, one in a library does not.
+- a test that starts the crate's binary (`env!("CARGO_BIN_EXE_x")`): the binary's `main` is reached and no test calls it.
+- the one-round search: the third bullet above.
+- renamed imports: a call ripple could not resolve, written under a name that `use .. as ..` gave (`use super::w1 as zed;` and `zed()` in a test
+  under an attribute macro, which leaves every call of the test unresolved), is looked up by `zed`, not by `w1`: the graph keeps no `use`. A call
+  ripple resolved is not affected (`pub use w1b as w1bb;` and `w1bb()` is an edge). A test attribute imported under another name
+  (`use std::prelude::v1::test as unit;`, `#[unit]`) is no test to ripple.
+- everything here is within the depth asked (`depth`, 5 by default).
+
+Measured on 35 crates of the two reviews (`f` broken by an environment variable, `cargo test --workspace`): cargo fails 171 tests and programs. 46 are listed under ids, 82 are named by an entry of their own, 16 through the entry that names their
+file, 1 through an entry that says to run every test, and 26 are in no list: 11 by implicit calls, 6 by a `macro_rules!`, 3 by a renamed import,
+2 by an `include!`d file, 2 by an imported `main`, 1 by a function used as a value and 1 by a test that starts the crate's binary. Every
+command the entries print was run on intact code (21 of 21 pass, and each fails when `f` is broken), and every id still runs exactly one passing
+test (37 of the matrix, 17 of the `layout` crate).
+
 On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
 come from a call ripple could not resolve, in a test or in a function a test reaches, number a median of 0 to 2 (rs-ripgrep 2), a 90th
 percentile of 3 to 114 and a maximum of 14 to 135 (rs-ripgrep 114 and 135, rs-serde 21 and 73, rs-bat 9 and 81, rs-fd 10 and 15,
 rs-mini-redis 3 and 14); 18 of the 250 symbols gave more than 40 (rs-ripgrep 13, rs-bat 3, rs-serde 2), which are printed as one line that
-says to run every test; no reached function came out of the second rule on any of them. One `impact` query takes about 70 ms of CPU on
-rs-ripgrep (50 before this rule) and about 1 ms on 150 crates with 6000 tests.
+says to run every test; no reached function came out of the second rule on any of them. A name some `let` or parameter binds is looked up now:
+it adds 9 entries to 2 of the 50 symbols of rs-bat and none on the other four corpora (the five corpora hold 32, 8, 0, 338 and 635 such
+calls). One `impact` query takes about 40 ms of CPU on rs-ripgrep (51 on the branch before this
+change) and about 1 ms on 150 crates with 6000 tests.
 
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format

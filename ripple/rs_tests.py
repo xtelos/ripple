@@ -44,6 +44,8 @@ takes the id and runs exactly that test. Each rule below was measured against ca
   is withheld for that function alone.
 - A path check cannot carry (`::` in it, a leading `-` or `@`), and a file that is not in the directory of its package.
 
+What no list can name for Rust is LIMITS (below), said once and printed by the README, the server and the CLI.
+
 Doc tests are not read: a doc test is a code block in a comment, not a symbol, so one that calls a symbol is neither listed
 nor named. Nor is a test in a file another file pulls in with `include!` (no `mod` reaches it, so no crate reads it), nor one a
 `macro_rules!` writes. The test a `harness = false` target is (its own `main`; a lib, a bin, a test target, and an example or bench
@@ -804,6 +806,8 @@ OWN_ID = "It has the id `{ident}`, which `check` runs"
 NO_ID = "It has no id: {why}"
 IN_BINARY = "It is {where}, so which test runs it is not known: {how}"
 RUN_FILE = "run the file with `check {file}`"
+RUN_PROGRAM = "run the program with `check {root}`"
+RUN_EVERY = "run every test (`check` with no arguments)"
 RUN_ALL = "run every test (`check` with no arguments), since `check` takes no file in a bench target"
 VIA_HELPER = (
     "{steps} call{s} of the repo lead from it to `{helper}`, which has a call `{call}` at {file}:{line} that ripple could not resolve "
@@ -813,15 +817,43 @@ TOO_MANY = (
     "{count} tests and functions of test binaries may reach the symbol through calls named {names} that ripple could not resolve (the "
     "first is at {first}), so a list would name the whole suite and ripple cannot narrow it: run every test (`check` with no arguments)"
 )
+NO_ID_OF_THEM = (
+    "; {count} of them have no id, and a bare `check` does not run some of those (a `#[ignore]`d test, a package outside the workspace, "
+    "a test under a cfg ripple cannot evaluate)"
+)
 UNCALLED = (
     "{what} is {where}, and no listed or withheld test is known to call it (within the depth asked) or to hold a call of its name "
     "that ripple could not resolve, so which test runs it is not known (a suite called through `dyn` or a generic, a table of "
     "functions, a macro, a static or an `.init_array` function that runs before `main`): {how}"
 )
-# reasons that say the callee is no function of the repo (a local value, a field, a const): such a call is not a candidate
-NOT_A_FUNCTION = ("LOCAL", "CALLS_VALUE", "CALLS_CONST")
+# What ripple may leave out of the names it looks for: a call it can PROVE is no function of the repo. The proof is in the call, never in a name
+# seen elsewhere in the function: a const or a static (the path resolved to one) and the value of an expression (`f()()`, `t[0]()`, `(self.f)()`,
+# a call of a field or an element). A name bound by a `let` is no proof: `let x = x();` calls the function x, the binding being in effect only after
+# its own initializer, and a graph holds no order of bindings; so a call of a name some `let` or parameter of the function binds (LOCAL) is looked
+# up like any other, and so is `(w)()`, which is the call `w()`.
+LOCAL_WHY = (
+    "a name this function also binds, by a pattern, a parameter or a closure: ripple does not know whether that binding is in effect at the call "
+    "(`let x = x();` calls a function x, the `let` taking effect after its own initializer)"
+)
+PAREN_WHY = "the callee is a path written in parentheses, `(w)()`, which ripple does not read as the call of `w`"
+PLAIN_PATH = re.compile(r"(?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*")
+RAW = re.compile(r"\br#(?=[A-Za-z_])")
 REPEAT = False  # True: the name of a possibly reaching function joins the names looked for, until none is new. Measured: on rs-ripgrep that
 # names the whole suite for 36 of 50 symbols (median 519 entries), so the walk is one round
+# What `impact` cannot name for Rust, said once: README (Rust tests in `impact`), the server's instructions and `impact` tool text and the CLI print THIS
+# list, and tests/test_rs_impact_tests.py pins each item against all four. A test that reaches the symbol through one of these is in no list.
+LIMITS = (
+    "doc tests",
+    "tests written by, or calls made inside, a macro_rules!",
+    "include!d files",
+    "a function used as a value",
+    "a main imported from another file",
+    "implicit calls (operators, Drop, Display, `?`, into, parse, iterator methods, derived impls, lazy statics)",
+    "a test that starts the crate's binary",
+    "the one-round search (a function whose unresolved call has the name of another such function is not followed)",
+    "renamed imports (`use .. as ..`)",
+)
+RUST_LIMITS = "A Rust test can reach the symbol and be in no list when it does so through " + "; ".join(LIMITS) + ", and everything is within the depth asked."
 MAX_ROUNDS = 8
 WALK_DEPTH = 5  # calls of the repo from a possibly reaching function up to a test, at most
 CAP = 40  # more tests than this with a call of a reached name that ripple could not resolve: one counted line, not the suite
@@ -850,29 +882,51 @@ def could_be(form: str, kind: str) -> bool:
     return True
 
 
+def strip_parens(text: str) -> str | None:
+    """The path a parenthesised callee writes, `(w32)` and `((a::w))` giving `w32` and `a::w`; None when what is inside is not a plain path
+    (`(self.f)`, `(*p)`, `(f())`: an expression, the value a call runs) or when the text is not whole (the indexer cuts long text)."""
+    text = text.strip()
+    while text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    text = re.sub(r"::<[^<>()]*>", "", text)  # a turbofish does not change what is called
+    return text if PLAIN_PATH.fullmatch(text) else None
+
+
+def callee_text(text: str, reason: str, value: str, const: str) -> str | None:
+    """The callee of an unresolved call as it is looked up (`r#` taken off the names, as the compiler sees them), None when the call is proven
+    to be no function of the repo: the call of a const or a static, or of an expression's value. `(w)()` is the call of `w`."""
+    if reason == const:
+        return None
+    if reason == value:
+        text = strip_parens(text) if text.startswith("(") else None
+        if text is None:
+            return None
+    return RAW.sub("", text) if "r#" in text else text
+
+
 class RustTestCollection:
     """The Rust profile's test collection: the ids the indexer decided on (Graph.test_ids), read per symbol, and what a question about
     a symbol reaches that runs in a test binary with no test known to call it (`unlisted`)."""
 
     def __init__(self, graph: Graph):
         self.graph = graph
-        self._facts: tuple[dict[str, list[tuple[tuple[str, ...], str]]], list[tuple[str, bool]]] | None = None
+        self._facts: tuple[dict[str, list[tuple[tuple[str, ...], str, bool]]], list[tuple[str, bool]]] | None = None
 
     def node_ids(self, symbol_id: str) -> list[str]:
         found = self.graph.test_ids.get(symbol_id)
         return [found] if found else []
 
-    def facts(self) -> tuple[dict[str, list[tuple[tuple[str, ...], str]]], list[tuple[str, bool]]]:
-        """(file -> the (module path, name) of each test the graph holds in it, the root file of each `harness = false` program and whether
-        it is a bench target)."""
+    def facts(self) -> tuple[dict[str, list[tuple[tuple[str, ...], str, bool]]], list[tuple[str, bool]]]:
+        """(file -> the (module path, name, whether it has an id) of each test the graph holds in it, the root file of each `harness = false`
+        program and whether it is a bench target)."""
         if self._facts is None:
-            hosts: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+            hosts: dict[str, list[tuple[tuple[str, ...], str, bool]]] = {}
             roots: list[tuple[str, bool]] = []
             graph = self.graph
             for sid in [*graph.test_ids, *graph.tests_withheld]:
                 symbol = graph.symbols.get(sid)
                 if symbol is not None:
-                    hosts.setdefault(symbol.file, []).append((module_path(sid), symbol.name))
+                    hosts.setdefault(symbol.file, []).append((module_path(sid), symbol.name, sid in graph.test_ids))
                     if graph.tests_withheld.get(sid, "").startswith(HARNESS_MAIN_START):
                         roots.append((symbol.file, "a bench target" in graph.tests_withheld[sid]))
             self._facts = (hosts, roots)
@@ -882,24 +936,49 @@ class RustTestCollection:
         """(where the symbol is, what to run), when it is in code that a test build holds and a normal build does not, as far as the graph shows
         it: a file under a directory named `tests` or a module file named `tests` (test code by every convention, and for a top-level `tests`
         directory by cargo's own: it is compiled only into test targets), the program of a `harness = false` target, or an inline module that
-        holds a test (a `mod tests`). `check` takes a file in all of these but a bench target, where only a bare `check` runs it."""
+        holds a test (a `mod tests`).
+
+        What to run is a command that does something, never a guess. `check FILE` runs the tests in the file's modules, or the whole target when the
+        file is a test target's root: it runs a test only where the file holds a test that has an id. So a file that holds none (a module the test
+        files declare with `mod common;`, whose helpers a test calls; a file whose tests are all withheld) is answered with every test, and a file
+        that may be a module of a `harness = false` program (it lies in the directory of the program's root) with the program's root, `check` taking
+        no module of a program that has no test names. A bench target takes no file: only a bare `check` runs it."""
         file = self.graph.symbols[sid].file
         hosts, roots = self.facts()
         parts = file.split("/")
-        run_file = RUN_FILE.format(file=file)
-        if "tests" in parts[:-1] or parts[-1] == "tests.rs":
-            return f"in `{file}`, a path named `tests`, which holds test code", run_file
+        under_tests = "tests" in parts[:-1] or parts[-1] == "tests.rs"
+        ided = [name for _, name, has_id in hosts.get(file, ()) if has_id]
+        for root, bench in roots:
+            if file == root:
+                return f"in `{file}`, the program of a target with `harness = false`", RUN_ALL if bench else RUN_FILE.format(file=file)
+        if under_tests and ided:
+            return f"in `{file}`, a path named `tests`, which holds test code", RUN_FILE.format(file=file)
+        near = []
         for root, bench in roots:
             # the modules of a crate root lie in its own directory (whatever the file is called). In `src` they lie among the library's, which are
             # not this program's: only the root file itself is named there
             directory = root.rsplit("/", 1)[0] if "/" in root else ""
-            if file == root or (directory.rsplit("/", 1)[-1] not in ("src", "") and file.startswith(directory + "/")):
-                return f"in `{file}`, which is part of the program of `{root}`, a target with `harness = false`", RUN_ALL if bench else run_file
+            if directory.rsplit("/", 1)[-1] not in ("src", "") and file.startswith(directory + "/"):
+                near.append((root, bench))
+        if near:
+            roots_named = ", ".join(f"`{root}`" for root, _ in near)
+            where = f"in `{file}`, which may be a module of the program of {roots_named}, a target with `harness = false` (it lies in that directory)"
+            if len(near) == 1 and not near[0][1]:
+                return where, RUN_PROGRAM.format(root=near[0][0])
+            return where, RUN_EVERY if len(near) > 1 else RUN_ALL
+        if under_tests:
+            return (
+                f"in `{file}`, a path named `tests`, which holds test code and no test with an id (a module that test files declare with `mod`, "
+                f"or a test file whose tests have none), so checking that file alone would run no test",
+                RUN_EVERY,
+            )
         here = module_path(sid)
-        for path, name in hosts.get(file, ()):
-            if path and here[: len(path)] == path:
-                return f"in `{file}`, in the module `{'::'.join(path)}` that holds the test `{name}`", run_file
-        return None
+        matches = [(path, name, has_id) for path, name, has_id in hosts.get(file, ()) if path and here[: len(path)] == path]
+        if not matches:
+            return None
+        path, name, has_id = min(matches, key=lambda m: not m[2])  # one with an id first: it is what `check FILE` runs
+        where = f"in `{file}`, in the module `{'::'.join(path)}` that holds the test `{name}`"
+        return where, RUN_FILE.format(file=file) if has_id else RUN_EVERY
 
     def unlisted(self, distance: dict[str, int], targets: set[str]) -> list[dict]:
         """The `tests_not_listed` entries for what an impact answer reached (symbol id -> hops), beyond the functions the indexer withheld
@@ -907,8 +986,9 @@ class RustTestCollection:
 
         The invariant: a test that reaches the symbol is in a list. Where ripple has no edge to prove it, it names the test:
           - a test (one with an id, or withheld), or a function of code only a test binary holds, with a call ripple could not resolve
-            whose last name is the symbol's or a reached caller's: the call site is named. A call that cannot be that symbol is left
-            out: a local value, a method call against a function, a bare name against an associated function;
+            whose last name is the symbol's or a reached caller's: the call site is named. A call that the call itself proves is no
+            function of the repo is left out: the value of an expression, a const or a static, a method call against a function, a bare name
+            against an associated function. A name some binding of the function writes proves nothing (`let x = x();`: LOCAL_WHY);
           - a test that reaches, by edges and WALK_DEPTH calls at most, a function (a test or not) with such a call: the test is named with that
             function and its call, for the helper that makes a call ripple could not resolve;
           - a reached function that runs in a test binary (see in_binary) and that no listed or withheld test is known to call, nor any
@@ -916,44 +996,59 @@ class RustTestCollection:
             functions, a macro, a static or an `.init_array` function, a `harness = false` program.
         """
         from . import rs_indexer as ri
-        from .queries import _called_name
+        from .queries import _CALLED_RUST
         from .registry import writes_colon_members
 
         graph = self.graph
         rust = {sid for sid in distance if sid in graph.symbols and writes_colon_members(graph.symbols[sid].file)}
         here = {t for t in targets if t in graph.symbols and writes_colon_members(graph.symbols[t].file)} | rust
-        proven = {getattr(ri, name) for name in NOT_A_FUNCTION}
+        value, const = ri.CALLS_VALUE, ri.CALLS_CONST
         listed = {sid for sid in rust if sid in graph.test_ids or sid in graph.tests_withheld}
         is_test = lambda sid: sid in graph.test_ids or sid in graph.tests_withheld  # noqa: E731
         by_called: dict[str, list] = {}  # the unresolved calls of Rust files by the name they end with, minus those proven to be no function
+        in_rust: dict[str, bool] = {}  # file -> whether a Rust file (asked once per file, not once per call)
         for u in graph.unresolved:
-            if u.reason not in proven and u.caller in graph.symbols and writes_colon_members(u.file):
-                by_called.setdefault(_called_name(u.text, u.file), []).append(u)
+            if u.caller in graph.symbols:
+                rust_file = in_rust.get(u.file)
+                if rust_file is None:
+                    rust_file = in_rust[u.file] = writes_colon_members(u.file)
+                text = callee_text(u.text, u.reason, value, const) if rust_file else None
+                if text is not None:
+                    by_called.setdefault(_CALLED_RUST.split(text)[-1], []).append((u, text))  # the name its text ends with, as queries._called_name reads a Rust file's
         by_name: dict[str, list[tuple[str, int]]] = {}
         for sid in here:
             by_name.setdefault(graph.symbols[sid].name, []).append((sid, distance.get(sid, 0)))
         # Every function, test or not, with a call ripple could not resolve that may be the symbol or a reached caller ("possibly reaching").
         # With REPEAT, the name of each such function joins the names looked for (a call of it may reach the symbol too), until none is new.
-        found: dict[str, list[tuple[int, int, object, list[tuple[str, int]]]]] = {}  # caller -> (hops, line, call, candidates) of each call
+        found: dict[str, list[tuple[int, int, object, list[tuple[str, int]], str]]] = {}  # caller -> (hops, line, call, candidates, callee looked up) of each call
+        held: dict[str, list[tuple[str, str]]] = {}  # a reached function -> (name, callee looked up) of its calls that may be the symbol or a reached caller
         fresh = list(by_name)
         for _ in range(MAX_ROUNDS if REPEAT else 1):
             added: list[str] = []
             for name in fresh:
-                for u in by_called.get(name, ()):
+                for u, text in by_called.get(name, ()):
+                    candidates = [(sid, hops) for sid, hops in by_name[name] if could_be(call_form(text), graph.symbols[sid].kind)]
+                    if not candidates:
+                        continue
+                    if u.caller in distance:  # reached by edges already: its test, if it is one, is listed, but what its call may run is run
+                        held.setdefault(u.caller, []).append((name, text))
                     if u.caller in distance or u.caller in targets or u.caller in found and any(c[2] is u for c in found[u.caller]):
                         continue
-                    candidates = [(sid, hops) for sid, hops in by_name[name] if could_be(call_form(u.text), graph.symbols[sid].kind)]
-                    if candidates:
-                        new = u.caller not in found
-                        found.setdefault(u.caller, []).append((min(h for _, h in candidates), u.line, u, candidates))
-                        if new and not is_test(u.caller):  # a test is called by nothing: its name is no name to look for
-                            symbol = graph.symbols[u.caller]
-                            by_name.setdefault(symbol.name, []).append((u.caller, min(h for _, h in candidates) + 1))
-                            added.append(symbol.name)
+                    new = u.caller not in found
+                    found.setdefault(u.caller, []).append((min(h for _, h in candidates), u.line, u, candidates, text))
+                    if new and not is_test(u.caller):  # a test is called by nothing: its name is no name to look for
+                        symbol = graph.symbols[u.caller]
+                        by_name.setdefault(symbol.name, []).append((u.caller, min(h for _, h in candidates) + 1))
+                        added.append(symbol.name)
             fresh = sorted(set(added))
             if not fresh:
                 break
         entries: dict[str, dict] = {}
+
+        def why_of(u) -> str:
+            if u.reason == ri.LOCAL:
+                return LOCAL_WHY
+            return PAREN_WHY if u.reason == ri.CALLS_VALUE else u.reason.rstrip(".")  # a value call is in the lists only where it is a parenthesised path
 
         def what_of(candidates: list[tuple[str, int]]) -> str:
             ranked = sorted(candidates, key=lambda c: (c[1], c[0]))
@@ -971,59 +1066,68 @@ class RustTestCollection:
         helpers: list[tuple[int, str]] = []  # (hops, function) of the possibly reaching functions a test may reach by edges
         named_callers: dict[str, bool] = {}  # caller -> whether it is named itself: a test, or code only a test binary holds
         for caller, calls in sorted(found.items()):
-            hops, _, u, candidates = min(calls, key=lambda c: (c[0], c[1]))
+            hops, _, u, candidates, _ = min(calls, key=lambda c: (c[0], c[1]))
             own = is_test(caller)
             if own or self.in_binary(caller) is not None:
                 named_callers[caller] = True
                 more = f" ({len(calls) - 1} more such call{'s' if len(calls) > 2 else ''} in it.)" if len(calls) > 1 else ""
                 entries[caller] = {
                     "symbol": caller, "line": u.line, "distance": hops + 1, "file": u.file,
-                    "reason": UNRESOLVED_CALL.format(call=u.text, file=u.file, line=u.line, why=u.reason.rstrip("."), what=what_of(candidates), tail=tail_of(caller) + more),
+                    "reason": UNRESOLVED_CALL.format(call=u.text, file=u.file, line=u.line, why=why_of(u), what=what_of(candidates), tail=tail_of(caller) + more),
                 }
             if not own:
                 helpers.append((hops + 1, caller))
-        # The tests that reach a possibly reaching function by edges: walk the callers, WALK_DEPTH hops at most, the nearest first.
-        best: dict[str, tuple[int, str]] = {}  # function -> (hops from the symbol, the possibly reaching function it reaches)
+        # The tests that reach a possibly reaching function by edges: walk the callers, WALK_DEPTH calls at most, the nearest first. A function is
+        # visited again by a route with fewer calls behind it though a longer total: the route with the smaller total may have used its calls up
+        # before the test that the other one can still reach.
+        shown: dict[str, tuple[int, str]] = {}  # function -> (hops from the symbol, the possibly reaching function it reaches), by the nearest route
+        fewest: dict[str, int] = {}  # function -> the fewest calls any route to it has used
         todo: list[tuple[int, int, str, str]] = [(h, 0, c, c) for h, c in helpers]
         heapq.heapify(todo)
         while todo:
             total, steps, sid, helper = heapq.heappop(todo)
-            if sid in best or sid in distance or sid in targets:
+            if sid in distance or sid in targets or steps >= fewest.get(sid, WALK_DEPTH + 1):
                 continue
-            best[sid] = (total, helper)
+            fewest[sid] = steps
+            shown.setdefault(sid, (total, helper))
             if steps < WALK_DEPTH:
                 for edge in graph.callers_index.get(sid, ()):
-                    if edge.caller not in best and edge.caller in graph.symbols:
+                    if edge.caller in graph.symbols:
                         heapq.heappush(todo, (total + 1, steps + 1, edge.caller, helper))
-        for sid, (total, helper) in sorted(best.items(), key=lambda kv: (kv[1][0], kv[0])):
+        for sid, (total, helper) in sorted(shown.items(), key=lambda kv: (kv[1][0], kv[0])):
             if sid == helper or not is_test(sid) or sid in entries:
                 continue
-            hops, _, u, candidates = min(found[helper], key=lambda c: (c[0], c[1]))
+            hops, _, u, candidates, _ = min(found[helper], key=lambda c: (c[0], c[1]))
             entries[sid] = {
                 "symbol": sid, "line": u.line, "distance": total, "file": u.file,
                 "reason": VIA_HELPER.format(
-                    helper=helper, steps=total - (hops + 1), s="" if total - (hops + 1) == 1 else "s", call=u.text, file=u.file, line=u.line, why=u.reason.rstrip("."),
+                    helper=helper, steps=total - (hops + 1), s="" if total - (hops + 1) == 1 else "s", call=u.text, file=u.file, line=u.line, why=why_of(u),
                     what=what_of(candidates), tail=tail_of(sid),
                 ),
             }
         if len(entries) > CAP:
             first = min(entries.values(), key=lambda e: (e["distance"], e["symbol"]))
-            names = sorted({_called_name(c[2].text, c[2].file) for calls in found.values() for c in calls})
-            shown = ", ".join(f"`{n}`" for n in names[:3]) + (f" and {len(names) - 3} more names" if len(names) > 3 else "")
+            names = sorted({_CALLED_RUST.split(c[4])[-1] for calls in found.values() for c in calls})
+            written = ", ".join(f"`{n}`" for n in names[:3]) + (f" and {len(names) - 3} more names" if len(names) > 3 else "")
+            without_id = sum(1 for sid in entries if sid not in graph.test_ids)
             entries = {
                 "": {
                     "symbol": f"({len(entries)} tests and functions of test binaries)", "line": first["line"],
                     "distance": first["distance"], "file": first["file"],
-                    "reason": TOO_MANY.format(count=len(entries), names=shown, first=f"{first['file']}:{first['line']}"),
+                    "reason": TOO_MANY.format(count=len(entries), names=written, first=f"{first['file']}:{first['line']}") + (NO_ID_OF_THEM.format(count=without_id) if without_id else ""),
                 }
             }
-        covered = set(listed) | {sid for caller in named_callers for _, _, _, cands in found[caller] for sid, _ in cands}
+        covered = set(listed) | {sid for caller in named_callers for _, _, _, cands, _ in found[caller] for sid, _ in cands}
         stack = list(covered)
-        while stack:  # a function a covered symbol calls is run by it
-            for edge in graph.callees_index.get(stack.pop(), ()):
-                if edge.callee in distance and edge.callee not in covered:
-                    covered.add(edge.callee)
-                    stack.append(edge.callee)
+        while stack:  # a function a covered symbol calls is run by it, and so is what a call of it that ripple could not resolve may be
+            sid = stack.pop()
+            reached = [edge.callee for edge in graph.callees_index.get(sid, ()) if edge.callee in distance]
+            for name, text in held.get(sid, ()):
+                reached += [c for c, _ in by_name[name] if could_be(call_form(text), graph.symbols[c].kind)]
+            for callee in reached:
+                if callee not in covered:
+                    covered.add(callee)
+                    stack.append(callee)
         for sid in sorted(rust, key=lambda s: (distance[s], s)):
             symbol = graph.symbols[sid]
             found_in = None if sid in covered else self.in_binary(sid)
