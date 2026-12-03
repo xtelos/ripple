@@ -671,7 +671,7 @@ def test_a_reached_test_that_has_no_id_is_named_with_why_and_stays_among_the_cal
     assert "#[ignore]" in named["src/lib:tests::slow"] and "does not evaluate" in named["src/lib:tests::only_unix"]
     assert [e["symbol"] for e in result["by_file"]["src/lib.rs"]] == ["src/lib:tests::only_unix", "src/lib:tests::slow"]
     printed = format_impact(result)
-    assert "src/lib.rs::tests::runs" in printed and "src/lib:tests::slow" in printed and "have no id `check` can run (2)" in printed
+    assert "src/lib.rs::tests::runs" in printed and "src/lib:tests::slow" in printed and "are not in the list above (2)" in printed
 
 
 @needs_rust_parser
@@ -778,9 +778,11 @@ def test_attribute_macros_that_make_tests_are_withheld_not_trusted(make_repo):
     assert sorted(graph.tests_withheld) == [f"src/lib:t{i}" for i in range(1, 10)]
     assert all("attribute macro" in why or "benchmark" in why for why in graph.tests_withheld.values())
     result = queries.impact(graph, "f")
-    # a function under an attribute macro has every call unresolved: only the benchmark (no macro) is reached, the rest are
-    # among the possible missed callers, as before
-    assert result["tests"] == [] and [e["symbol"] for e in result["tests_not_listed"]] == ["src/lib:t8"]
+    # a function under an attribute macro has every call unresolved: only the benchmark (no macro) is reached by an edge. The rest are
+    # among the possible missed callers, and each is named too, at the call, as a test that may reach `f`
+    assert result["tests"] == []
+    assert [e["symbol"] for e in result["tests_not_listed"]] == [f"src/lib:t{i}" for i in range(1, 10)]
+    assert all("could not resolve" in e["reason"] for e in result["tests_not_listed"] if e["symbol"] != "src/lib:t8")
     assert result["possible_missed_total"] == 8
 
 
@@ -830,3 +832,762 @@ def test_a_non_test_function_of_a_rust_repo_is_still_a_caller_and_the_answer_has
     assert result["tests"] == [] and [e["symbol"] for e in result["by_file"]["src/lib.rs"]] == ["src/lib:g"]
     assert "tests_not_listed" not in result
     assert build_graph(repo, RUST).to_dict().get("test_ids") is None
+
+
+# ---- round 2: a test that reaches the symbol is in a list -------------------------------------------------------
+#
+# `impact` names every test that may reach the symbol and that no edge proves: a call ripple could not resolve whose name is the
+# symbol's or a reached caller's, and a reached function of a test binary that no listed test is known to call. Each crate below is
+# one shape cargo measured: with `f` broken (`BRK` set, which `FLEX` reads) the tests named here fail, and nothing that fails is in
+# neither list.
+
+FLEX = 'pub fn f() -> i32 { if std::env::var("BRK").is_ok() { 2 } else { 1 } }'
+PM = {
+    "Cargo.toml": manifest("pm", "\n[lib]\nproc-macro = true\n"),
+    "src/lib.rs": "use proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn serial(_a: TokenStream, i: TokenStream) -> TokenStream { i }\n",
+}
+WRAP = {
+    "Cargo.toml": manifest("wrap", '\n[dependencies]\npm = { path = "../pm" }\n'),
+    "src/lib.rs": f"""\
+        {FLEX}
+        pub fn wrapper() -> i32 {{ f() }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] #[pm::serial] fn s_direct() {{ assert_eq!(f(), 1); }}
+            #[test] #[pm::serial] fn s_via() {{ assert_eq!(wrapper(), 1); }}
+            #[test] #[cfg_attr(miri, ignore)] fn miri_via() {{ assert_eq!(wrapper(), 1); }}
+            #[cfg_attr(unix, test)] fn cfgattr_via() {{ assert_eq!(wrapper(), 1); }}
+            #[test] fn unrelated() {{ assert_eq!(2 + 2, 4); }}
+        }}
+        """,
+}
+ITM = {
+    "Cargo.toml": manifest("itm"),
+    "src/lib.rs": f"""\
+        {FLEX}
+        pub fn wrapper() -> i32 {{ f() }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            macro_rules! tcase {{ ($n:ident, $e:expr) => {{ #[test] fn $n() {{ assert_eq!($e, 1); }} }} }}
+            tcase!(gen_a, f());
+            #[test] fn plain_direct() {{ assert_eq!(f(), 1); }}
+            #[test] fn plain_via() {{ assert_eq!(wrapper(), 1); }}
+            #[test] fn unrelated() {{ assert_eq!(2 + 2, 4); }}
+        }}
+        """,
+}
+STE = {
+    "Cargo.toml": manifest("ste"),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/suite.rs": """\
+        struct S;
+        trait Suite { fn test_one(&self); fn test_two(&self) { assert_eq!(ste::f(), 1); } }
+        impl Suite for S { fn test_one(&self) { assert_eq!(ste::f(), 1); } }
+        #[test] fn dynd() { let s: Box<dyn Suite> = Box::new(S); s.test_one(); s.test_two(); }
+        fn gen<T: Suite>(t: T) { t.test_one() }
+        #[test] fn generic() { gen(S) }
+        #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+        """,
+}
+TBL = {
+    "Cargo.toml": manifest("tbl"),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/table.rs": """\
+        fn case_a() { assert_eq!(tbl::f(), 1); }
+        static CASES: &[fn()] = &[case_a];
+        #[test] fn table_t() { for c in CASES { c(); } }
+        #[test] fn table_local() { let cs: [fn(); 1] = [case_a]; for c in cs { c(); } }
+        fn run(g: fn()) { g() }
+        #[test] fn by_value() { run(case_a); }
+        #[test] fn unrelated() { assert_eq!(2 + 2, 4); }
+        """,
+}
+LOCM = {
+    "Cargo.toml": manifest("locm"),
+    "src/lib.rs": f"""\
+        {FLEX}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            fn helper_only() -> i32 {{ f() }}
+            macro_rules! body {{ ($e:expr) => {{ assert_eq!($e, 1) }} }}
+            #[test] fn inbody() {{ body!(helper_only()); }}
+            #[test] fn mapg() {{ fn h(_: ()) -> i32 {{ f() }} assert_eq!(Some(()).map(h).unwrap(), 1); }}
+            #[test] fn unrelated() {{ assert_eq!(2 + 2, 4); }}
+        }}
+        """,
+}
+CTOR = {
+    "Cargo.toml": manifest("ctor"),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/a.rs": """\
+        use std::sync::LazyLock;
+        static V: LazyLock<i32> = LazyLock::new(|| ctor::f());
+        thread_local! { static T: i32 = ctor::f(); }
+        #[test] fn lazy_t() { assert_eq!(*V, 1); }
+        #[test] fn tl() { T.with(|t| assert_eq!(*t, 1)); }
+        """,
+    "tests/ctor2.rs": """\
+        #[used] #[link_section = ".init_array"]
+        static INIT: extern "C" fn() = init;
+        extern "C" fn init() { if ctor::f() != 1 { std::process::abort(); } }
+        #[test] fn nothing2() {}
+        """,
+}
+HARN = {
+    "Cargo.toml": manifest(
+        "harn",
+        '\n[lib]\nharness = false\n'
+        '\n[[test]]\nname = "own"\npath = "tests/own.rs"\nharness = false\n'
+        '\n[[test]]\nname = "own3"\npath = "tests/own3.rs"\nharness = false\n'
+        '\n[[bin]]\nname = "hb"\npath = "src/hb.rs"\nharness = false\n'
+        '\n[[example]]\nname = "e"\npath = "examples/e.rs"\nharness = false\ntest = true\n'
+        '\n[[bench]]\nname = "b"\npath = "benches/b.rs"\ntest = true\n'
+        '\n[[bench]]\nname = "c"\npath = "benches/c.rs"\nharness = false\ntest = true\n',
+    ),
+    "src/lib.rs": f"{FLEX}\n#[cfg(test)] fn main() {{ assert_eq!(f(), 1); }}\n",
+    "src/hb.rs": "fn main() { assert_eq!(harn::f(), 1); }\n",
+    "examples/e.rs": "fn main() { assert_eq!(harn::f(), 1); }\n",
+    "benches/b.rs": "#[test] fn bench_t() { assert_eq!(harn::f(), 1); }\n",
+    "benches/c.rs": "fn main() { assert_eq!(harn::f(), 1); }\n",
+    "tests/own.rs": "mod case { pub fn c1() { assert_eq!(harn::f(), 1); } }\nfn main() { case::c1(); }\n",
+    "tests/own3.rs": 'fn c3() { assert_eq!(harn::f(), 1); }\nfn main() { let t: Vec<(&str, fn())> = vec![("c3", c3)]; for (_, f) in t { f(); } }\n',
+}
+OPTDEP = {"Cargo.toml": manifest("optdep"), "src/lib.rs": "pub fn g() {}\n"}
+OPTF = {
+    "Cargo.toml": manifest(
+        "optf",
+        '\n[features]\ndefault = ["opt"]\n\n[dependencies]\nopt = { package = "optdep", path = "../optdep", optional = true }\n'
+        '\n[[test]]\nname = "rf"\npath = "tests/rf.rs"\nrequired-features = ["opt"]\n',
+    ),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/rf.rs": "#[test] fn rft() { assert_eq!(optf::f(), 1); }\n",
+}
+NOM = {
+    "Cargo.toml": manifest("nom"),
+    "src/lib.rs": f"{FLEX}\n",
+    "tests/nomain2.rs": '#![cfg_attr(test, no_main)]\n#[no_mangle] pub extern "C" fn main() -> i32 { 0 }\n#[test] fn nomain2t() { assert_eq!(nom::f(), 1); }\n',
+    "tests/plain.rs": "#[test] fn plain_t() { assert_eq!(nom::f(), 1); }\n",
+}
+def own_name(**crates: dict[str, str]) -> dict[str, str]:
+    """files_of, with the `f` and the `wrapper` of each crate renamed `f_<crate>`, `wrapper_<crate>`: a call is matched to a symbol by its name, so crates that each
+    have an `f` would be candidates for one another's calls (ripple keeps no dependency graph between the packages of a workspace)."""
+    return files_of(**{c: {rel: re.sub(r"\b(f|wrapper)\b", lambda m, c=c: f"{m[1]}_{c}", text) if rel.endswith(".rs") else text for rel, text in files.items()} for c, files in crates.items()})
+
+
+REACH = {
+    "Cargo.toml": '[workspace]\nmembers = ["pm", "wrap", "itm", "ste", "tbl", "locm", "ctor", "harn", "optf", "optdep", "nom"]\nresolver = "2"\n',
+    **own_name(pm=PM, wrap=WRAP, itm=ITM, ste=STE, tbl=TBL, locm=LOCM, ctor=CTOR, harn=HARN, optdep=OPTDEP, optf=OPTF, nom=NOM),
+}
+
+
+@pytest.fixture(scope="module")
+def reach(tmp_path_factory):
+    repo = write(tmp_path_factory.mktemp("reach"), REACH)
+    return repo, build_graph(repo, RUST)
+
+
+def impact_of(graph, package: str) -> dict:
+    return queries.impact(graph, f"{package}/src/lib:f_{package}", limit=1000)
+
+
+def named(result: dict) -> dict[str, dict]:
+    return {e["symbol"].split(":", 1)[-1]: e for e in result.get("tests_not_listed", [])}
+
+
+def files_named(result: dict) -> set[str]:
+    return {e["file"] for e in result.get("tests_not_listed", [])} | {t["file"] for t in result["tests"]}
+
+
+@needs_rust_parser
+@pytest.mark.parametrize(
+    ("package", "expected", "via"),
+    [
+        ("wrap", {"tests::s_direct", "tests::s_via", "tests::miri_via", "tests::cfgattr_via"}, "tests::s_via"),
+        ("itm", {"tests::plain_direct", "tests::plain_via"}, "tests::plain_via"),
+    ],
+)
+def test_a_test_whose_calls_ripple_could_not_resolve_is_named_with_the_call_site(reach, package, expected, via):
+    _, graph = reach
+    result = impact_of(graph, package)
+    got = named(result)
+    assert set(got) == expected  # `unrelated` does not call anything of the repo, so it is not named
+    for name, entry in got.items():
+        assert "ripple could not resolve" in entry["reason"] and f"{package}/src/lib.rs:{entry['line']}" in entry["reason"], name
+        assert entry["file"] == f"{package}/src/lib.rs"
+    assert got[via]["distance"] == 2  # one hop past `wrapper`
+    assert result["tests"] == []
+
+
+@needs_rust_parser
+def test_a_named_test_says_whether_it_has_an_id_check_runs_and_why_it_has_none(reach):
+    _, graph = reach
+    plain = named(impact_of(graph, "itm"))["tests::plain_via"]["reason"]
+    assert "It has the id `itm/src/lib.rs::tests::plain_via`" in plain
+    withheld = named(impact_of(graph, "wrap"))["tests::s_via"]["reason"]
+    assert "It has no id" in withheld and "attribute macro" in withheld
+
+
+@needs_rust_parser
+@pytest.mark.parametrize(
+    ("package", "file", "function"),
+    [
+        ("ste", "ste/tests/suite.rs", "gen"),  # a suite driven through a generic and through `dyn`
+        ("tbl", "tbl/tests/table.rs", "case_a"),  # a table of function pointers
+        ("locm", "locm/src/lib.rs", "inbody"),  # a call inside a macro of the file
+        ("locm", "locm/src/lib.rs", "h"),  # a function handed to `map`
+        ("ctor", "ctor/tests/ctor2.rs", "init"),  # an `.init_array` function
+        ("ctor", "ctor/tests/a.rs", "a"),  # a static initialiser and `thread_local!`: the module of the file
+        ("harn", "harn/tests/own3.rs", "c3"),  # a `harness = false` table
+    ],
+)
+def test_a_function_of_a_test_binary_that_no_test_is_known_to_call_names_the_file_to_run(reach, package, file, function):
+    _, graph = reach
+    result = impact_of(graph, package)
+    entries = [e for e in result.get("tests_not_listed", []) if e["file"] == file and graph.symbols[e["symbol"]].name == function]
+    assert entries, (function, sorted(named(result)))
+    assert f"check {file}" in entries[0]["reason"] or "which ripple could not resolve" in entries[0]["reason"]
+
+
+@needs_rust_parser
+def test_a_reached_helper_a_listed_test_calls_is_not_named_as_uncalled(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("h"),
+            "src/lib.rs": f"""\
+                {SYMBOL}
+                #[cfg(test)] mod tests {{
+                    use super::*;
+                    fn helper() -> i32 {{ f() }}
+                    fn orphan() -> i32 {{ f() }}
+                    #[test] fn calls_helper() {{ assert_eq!(helper(), 1); }}
+                }}
+                """,
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert [t["node_id"] for t in result["tests"]] == ["src/lib.rs::tests::calls_helper"]
+    assert sorted(named(result)) == ["tests::orphan"]  # `helper` is run by the test that calls it
+    assert "no listed or withheld test is known to call it" in named(result)["tests::orphan"]["reason"]
+
+
+NOISE = """\
+pub struct S;
+impl S { pub fn g(&self) -> i32 { 1 } }
+pub fn f() -> i32 { 1 }
+pub fn make() -> S { S }
+mod other { pub fn h() {} }
+#[cfg(test)] mod tests {
+    use super::*;
+    #[test] fn method_named_f() { let v = make(); v.f(); }
+    #[test] fn method_named_g() { let v = make(); v.g(); }
+    #[test] fn bare_g() { g(); }
+    #[test] fn bare_h() { h(); }
+    #[test] fn local_f() { let f = || 1; f(); }
+    #[test] fn unrelated() { let v = make(); v.other(); }
+}
+"""
+
+
+@needs_rust_parser
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [
+        ("f", []),  # a method call is no call of a function, and a name bound in the test is no repo function
+        ("src/lib:S::g", ["tests::method_named_g"]),  # a method call may run a method; a bare `g()` never runs an associated function
+        ("src/lib:other::h", ["tests::bare_h"]),  # a bare name may run a function
+    ],
+)
+def test_an_unresolved_call_that_cannot_be_the_symbol_does_not_name_its_test(make_repo, symbol, expected):
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": NOISE})
+    result = queries.impact(build_graph(repo, RUST), symbol)
+    assert sorted(named(result)) == expected and result["tests"] == []
+
+
+@needs_rust_parser
+def test_a_call_with_the_symbols_name_in_a_test_nothing_reaches_is_named_when_nothing_calls_the_symbol_by_a_resolved_edge(make_repo):
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": NOISE})
+    result = queries.impact(build_graph(repo, RUST), "src/lib:other::h")
+    assert result["affected"] == 0 and "tests::bare_h" in named(result)
+
+
+@needs_rust_parser
+def test_more_tests_with_such_a_call_than_a_list_can_use_become_one_counted_line(make_repo):
+    from ripple import rs_tests
+
+    many = "".join(f"    #[test] #[serial] fn t{i}() {{ f(); }}\n" for i in range(rs_tests.CAP + 5))
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[cfg(test)] mod tests {{\n    use super::*;\n{many}}}\n"})
+    result = queries.impact(build_graph(repo, RUST), "f")
+    [entry] = result["tests_not_listed"]
+    assert f"{rs_tests.CAP + 5} tests and functions of test binaries" in entry["symbol"] and "could not resolve" in entry["reason"]
+    assert "`check` with no arguments" in entry["reason"]
+    few = "".join(f"    #[test] #[serial] fn t{i}() {{ f(); }}\n" for i in range(3))
+    repo2 = make_repo({"Cargo.toml": manifest("y"), "src/lib.rs": f"{SYMBOL}\n#[cfg(test)] mod tests {{\n    use super::*;\n{few}}}\n"})
+    assert len(queries.impact(build_graph(repo2, RUST), "f")["tests_not_listed"]) == 3
+
+
+@needs_rust_parser
+def test_the_counted_line_is_shown_by_the_cli(make_repo):
+    from ripple import rs_tests
+
+    many = "".join(f"    #[test] #[serial] fn t{i}() {{ f(); }}\n" for i in range(rs_tests.CAP + 5))
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[cfg(test)] mod tests {{\n    use super::*;\n{many}}}\n"})
+    printed = format_impact(queries.impact(build_graph(repo, RUST), "f"))
+    assert "are not in the list above (1)" in printed and "could not resolve" in printed
+
+
+# a test that takes the symbol as a value and calls it through the value reaches it, and nothing in the graph says so
+@needs_rust_parser
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a function named as a value (`let p = f;`) is neither an edge nor an unresolved call, so no test that does it is named")
+def test_a_test_that_calls_the_symbol_through_a_function_pointer_is_named(make_repo):
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[test] fn fnptr() {{ let p = f; assert_eq!(p(), 1); }}\n"})
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert "fnptr" in {t["symbol"].split(":", 1)[1] for t in result["tests"]} | set(named(result))
+
+
+@needs_rust_parser
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a test in a file another file pulls in with `include!` is in no file ripple reads, so no symbol stands for it")
+def test_a_test_in_an_included_file_is_named(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f'{SYMBOL}\npub fn wrapper() -> i32 {{ f() }}\ninclude!("more.rs");\n',
+            "src/more.rs": "#[test] fn in_more() { assert_eq!(crate::wrapper(), 1); }\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert "in_more" in {t["symbol"].split(":", 1)[1] for t in result["tests"]} | set(named(result)) or "src/more.rs" in files_named(result)
+
+
+# ---- the same shapes against cargo -------------------------------------------------------------------------------
+
+
+def cargo_failures(repo: Path, package: str, broken: bool) -> tuple[int, list[str], list[str]]:
+    """(exit code, the tests that FAILED, the targets that failed as programs: `--test own3`) of `cargo test -p PACKAGE`, with `f` broken or not."""
+    import os
+
+    env = {k: v for k, v in os.environ.items() if k != "BRK"}
+    if broken:
+        env["BRK"] = "1"
+    out = subprocess.run(["cargo", "test", "-p", package, "--no-fail-fast", "--", "--test-threads=1"], cwd=repo, env=env, capture_output=True, text=True)
+    failed = [m.group(1) for m in re.finditer(r"^test (\S+) \.\.\. FAILED", out.stdout, re.M)]
+    programs = re.findall(r"error: test failed, to rerun pass `-p \S+ ([^`]+)`", out.stderr)
+    return out.returncode, failed, programs
+
+
+PROGRAM_FILE = {"--lib": "src/lib.rs", "--test own": "tests/own.rs", "--test own3": "tests/own3.rs", "--bin hb": "src/hb.rs", "--example e": "examples/e.rs", "--bench c": "benches/c.rs", "--bench b": "benches/b.rs"}
+
+
+@needs_rust_parser
+@needs_cargo
+@pytest.mark.parametrize("package", ["wrap", "itm", "ste", "tbl", "locm", "ctor", "harn"])
+def test_with_the_symbol_broken_nothing_cargo_fails_is_in_no_list(reach, cargo_env, package):
+    repo, graph = reach
+    code, failed, programs = cargo_failures(repo, package, broken=False)
+    assert code == 0, package  # and with `f` as it is, everything passes
+    code, failed, programs = cargo_failures(repo, package, broken=True)
+    assert failed or programs, package  # not vacuous
+    result = impact_of(graph, package)
+    names = {graph.symbols[t["symbol"]].name for t in result["tests"]} | {graph.symbols[e["symbol"]].name for e in result.get("tests_not_listed", [])}
+    files = files_named(result)
+    missing = []
+    for name in failed:
+        last = name.split("::")[-1]
+        hosts = {s.file for s in graph.symbols.values() if s.name == last and s.file.startswith(package + "/") and s.kind in ("function", "method")}
+        if last not in names and not hosts & files:
+            missing.append(name)
+    if package == "harn":  # programs with no test names: the file of each is named
+        assert set(programs) == set(PROGRAM_FILE), programs
+        missing += [program for program in programs if f"harn/{PROGRAM_FILE[program]}" not in files]
+    # a test a `macro_rules!` writes has no symbol (README says so): `gen_a` of `itm` is the one such test here
+    assert [m for m in missing if m != "tests::gen_a"] == []
+
+
+@needs_rust_parser
+@needs_cargo
+def test_the_ids_that_impact_lists_for_the_new_shapes_still_run_one_passing_test_and_fail_when_broken(reach, cargo_env, monkeypatch):
+    repo, graph = reach
+    ids = sorted(i for sid, i in graph.test_ids.items() if sid.split("/", 1)[0] in {"itm", "ste", "tbl", "locm", "optf"})
+    assert ids  # not vacuous
+    for ident in ids:
+        monkeypatch.delenv("BRK", raising=False)
+        ok = run_check(repo, tests=[ident], profile=RUST, timeout=300)
+        assert ok["passed"] is True and ok["counts"]["passed"] == 1, (ident, ok["problems"])
+    monkeypatch.setenv("BRK", "1")
+    for ident in ("itm/src/lib.rs::tests::plain_via", "ste/tests/suite.rs::dynd"):
+        broken = run_check(repo, tests=[ident], profile=RUST, timeout=300)
+        assert broken["passed"] is False, ident
+
+
+# ---- harness = false programs of every kind, and benches ------------------------------------------------------------
+
+
+@needs_rust_parser
+def test_the_main_of_every_program_run_without_libtest_is_named_with_what_check_does_with_it(reach):
+    _, graph = reach
+    mains = {sid.split(":", 1)[0] + ":" + sid.split(":", 1)[1]: why for sid, why in graph.tests_withheld.items() if sid.startswith("harn/") and sid.endswith(":main")}
+    assert sorted(mains) == [
+        "harn/benches/c:main", "harn/examples/e:main", "harn/src/hb:main", "harn/src/lib:main", "harn/tests/own3:main", "harn/tests/own:main",
+    ]
+    assert "Pass its file (harn/src/hb.rs) to `check`" in mains["harn/src/hb:main"]
+    assert "Pass its file (harn/examples/e.rs) to `check`" in mains["harn/examples/e:main"]
+    assert "a bench target" in mains["harn/benches/c:main"] and "`check` takes no id (and no file)" in mains["harn/benches/c:main"]
+
+
+@needs_rust_parser
+def test_a_bench_with_test_true_is_not_said_to_be_run_by_neither_and_one_without_it_is(reach, make_repo):
+    _, graph = reach
+    why = graph.tests_withheld["harn/benches/b:bench_t"]
+    assert "test = true" in why and "a bare `check` runs them" in why and "compiled only into" not in why
+    plain = build_graph(make_repo({"Cargo.toml": manifest("p"), "src/lib.rs": "pub fn f() {}\n", "benches/b.rs": "#[test] fn bt() { p::f(); }\n"}), RUST)
+    assert "compiled only into a bench target" in plain.tests_withheld["benches/b:bt"]
+
+
+@needs_rust_parser
+@needs_cargo
+def test_cargo_runs_what_the_harness_false_names_say_it_runs_and_check_takes_the_files_it_names(reach, cargo_env, monkeypatch):
+    repo, _ = reach
+    listed = subprocess.run(["cargo", "test", "-p", "harn", "--bench", "b", "--", "--list"], cwd=repo, capture_output=True, text=True)
+    assert "bench_t: test" in listed.stdout  # cargo does run the tests of a bench with `test = true`
+    monkeypatch.setenv("BRK", "1")
+    for file in ("src/hb.rs", "examples/e.rs", "tests/own3.rs", "src/lib.rs"):
+        result = run_check(repo, tests=[f"harn/{file}"], profile=RUST, timeout=300)
+        assert result["passed"] is False and result["summary"].endswith("with its own harness)"), (file, result["summary"])
+    for refused in ("harn/benches/c.rs", "harn/benches/b.rs::bench_t"):
+        with pytest.raises(ValueError, match="bench"):
+            run_check(repo, tests=[refused], profile=RUST, timeout=300)
+
+
+# ---- an optional dependency `default` turns on is a feature that is on ---------------------------------------------------
+
+
+@needs_rust_parser
+def test_a_required_feature_that_is_an_optional_dependency_in_default_is_on_and_the_test_has_its_id(reach):
+    _, graph = reach
+    assert graph.test_ids["optf/tests/rf:rft"] == "optf/tests/rf.rs::rft"
+
+
+@pytest.mark.parametrize(
+    ("features", "on"),
+    [
+        ('default = ["opt"]\nx = []', {"default", "opt"}),
+        ('default = ["opt/x"]\nx = []', {"default", "opt"}),
+        ('default = ["opt?/x"]\nx = []', {"default"}),
+        ('default = ["dep:opt"]\nx = []', {"default"}),
+        ('default = ["x"]\nx = ["opt"]', {"default", "x", "opt"}),
+        ("x = []", set()),
+    ],
+)
+def test_the_features_a_plain_test_run_has_on(features, on):
+    from ripple import rs_modules, rs_tests
+
+    assert rs_tests.enabled_features(rs_modules._toml().loads(f"[features]\n{features}\n")) == on
+
+
+@needs_rust_parser
+@needs_cargo
+def test_cargo_runs_the_test_that_requires_an_optional_dependency_default_turns_on(reach, cargo_env):
+    repo, _ = reach
+    assert "rft" in (cargo_list(repo, "optf", "--test", "rf") or set())
+    result = run_check(repo, tests=["optf/tests/rf.rs::rft"], profile=RUST, timeout=300)
+    assert result["passed"] is True and result["counts"]["passed"] == 1
+
+
+# ---- `#![no_main]` ------------------------------------------------------------------------------------------------------
+
+
+NO_MAIN_FILES = {
+    "tests/a_plain.rs": "#![no_main]\n#[test] fn plain() {}\n",
+    "tests/b_test.rs": "#![cfg_attr(test, no_main)]\n#[test] fn on_test() {}\n",
+    "tests/c_not.rs": "#![cfg_attr(not(test), no_main)]\n#[test] fn off_in_test() {}\n",
+    "tests/d_unix.rs": "#![cfg_attr(unix, no_main)]\n#[test] fn maybe() {}\n",
+    "tests/e_none.rs": "#[test] fn none() {}\n",
+}
+
+
+@needs_rust_parser
+def test_a_crate_root_with_no_main_in_a_test_build_has_no_ids_and_one_that_may_have_it_says_so(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("nm"),
+            "src/lib.rs": f"{SYMBOL}\nmod inner {{ #![no_main] #[test] fn inner_t() {{ assert_eq!(super::f(), 1); }} }}\n",
+            **NO_MAIN_FILES,
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert sorted(graph.test_ids.values()) == ["src/lib.rs::inner::inner_t", "tests/c_not.rs::off_in_test", "tests/e_none.rs::none"]
+    assert "#![no_main]" in graph.tests_withheld["tests/a_plain:plain"] and "no libtest `main`" in graph.tests_withheld["tests/a_plain:plain"]
+    assert "#![no_main]" in graph.tests_withheld["tests/b_test:on_test"]
+    assert "cannot evaluate" in graph.tests_withheld["tests/d_unix:maybe"] and "no_main" in graph.tests_withheld["tests/d_unix:maybe"]
+
+
+@needs_rust_parser
+@needs_cargo
+def test_cargo_lists_no_tests_for_a_crate_root_with_no_main_and_no_main_in_a_module_does_nothing(reach, cargo_env, make_repo):
+    repo, _ = reach
+    own = subprocess.run(["cargo", "test", "-p", "nom", "--test", "nomain2", "--", "--list"], cwd=repo, capture_output=True, text=True)
+    assert own.returncode == 0 and ": test" not in own.stdout  # its own `main` ran: no list of tests, so `check` cannot name one
+    plain = subprocess.run(["cargo", "test", "-p", "nom", "--test", "plain", "--", "--list"], cwd=repo, capture_output=True, text=True)
+    assert "plain_t: test" in plain.stdout
+    inner = make_repo({"Cargo.toml": manifest("nm"), "src/lib.rs": f"{SYMBOL}\nmod inner {{ #![no_main] #[test] fn inner_t() {{ assert_eq!(super::f(), 1); }} }}\n"})
+    assert "inner::inner_t" in (cargo_list(inner, "nm") or set())
+
+
+@needs_rust_parser
+def test_the_nomain_target_is_withheld_in_the_graph_of_the_reach_workspace(reach):
+    _, graph = reach
+    assert "nom/tests/nomain2.rs::nomain2t" not in graph.test_ids.values()
+    assert "#![no_main]" in graph.tests_withheld["nom/tests/nomain2:nomain2t"]
+    assert graph.test_ids["nom/tests/plain:plain_t"] == "nom/tests/plain.rs::plain_t"
+
+
+# ---- what the answer costs: nothing is read per test that is the same for every test -------------------------------------
+
+
+@needs_rust_parser
+def test_the_members_of_a_workspace_and_the_attributes_of_a_module_are_read_once_not_once_per_test(tmp_path, monkeypatch):
+    from ripple import rs_modules, rs_tests
+
+    calls = {"members": 0, "steps": 0, "workspace": 0}
+    real = {"members": rs_modules._member_dirs, "steps": rs_tests._module_step, "workspace": rs_tests.workspace_reason}
+
+    def counted(key):
+        def inner(*args, **kwargs):
+            calls[key] += 1
+            return real[key](*args, **kwargs)
+
+        return inner
+
+    monkeypatch.setattr(rs_modules, "_member_dirs", counted("members"))
+    monkeypatch.setattr(rs_tests, "_module_step", counted("steps"))
+    monkeypatch.setattr(rs_tests, "workspace_reason", counted("workspace"))
+
+    def build(tests: int) -> dict[str, int]:
+        files = {"Cargo.toml": '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n'}
+        for i in range(6):
+            body = "".join(f"#[test] fn t{j}() {{ assert_eq!(f(), 1); }}\n" for j in range(tests))
+            files[f"crates/c{i}/Cargo.toml"] = manifest(f"c{i}")
+            files[f"crates/c{i}/src/lib.rs"] = f"pub fn f() -> i32 {{ 1 }}\n#[cfg(test)] mod tests {{\nuse super::*;\n{body}}}\n"
+        repo = write(tmp_path / f"t{tests}", files)
+        calls.update(members=0, steps=0, workspace=0)
+        assert len(build_graph(repo, RUST).test_ids) == 6 * tests
+        return dict(calls)
+
+    none, few, many = build(0), build(1), build(25)
+    assert few["steps"] == many["steps"] > 0  # 25 times the tests, the same reading of the modules
+    assert few["workspace"] == many["workspace"] == 6  # once for each package
+    assert few["members"] - none["members"] == many["members"] - none["members"] == 1  # and the glob is read once for the workspace
+
+
+# ---- what the mutants the first round left standing say ----------------------------------------------------------------
+
+
+@needs_rust_parser
+def test_a_module_under_an_attribute_macro_withholds_its_tests(make_repo):
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{SYMBOL}\n#[serial_mod] mod m {{ #[test] fn t() {{ assert_eq!(super::f(), 1); }} }}\n"})
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "an attribute macro may have rewritten" in graph.tests_withheld["src/lib:m::t"]
+
+
+@needs_rust_parser
+def test_a_module_under_a_cfg_attr_ripple_cannot_evaluate_whose_payload_matters_withholds_its_tests(make_repo):
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f'{SYMBOL}\n#[cfg_attr(unix, path = "other.rs")] mod m {{ #[test] fn t() {{ assert_eq!(super::f(), 1); }} }}\n'})
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "a module around it has `#[cfg_attr(unix, path)]`" in graph.tests_withheld["src/lib:m::t"].replace("..", "")
+
+
+@needs_rust_parser
+def test_a_file_that_begins_with_an_inner_attribute_ripple_cannot_read_withholds_its_tests(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f"{SYMBOL}\nmod m;\n",
+            "src/m.rs": "#! /* c */ [cfg(not(test))]\n#[test] fn t() { assert_eq!(super::f(), 1); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "begins with an inner attribute ripple cannot read" in graph.tests_withheld["src/m:t"]
+
+
+@needs_rust_parser
+def test_a_members_list_with_an_entry_ripple_cannot_read_withholds_the_tests_of_the_packages_below_it(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": '[workspace]\nmembers = ["a", "b/**"]\nresolver = "2"\n',
+            "a/Cargo.toml": manifest("a"),
+            "a/src/lib.rs": "#[test] fn a_t() {}\n",
+            "z/Cargo.toml": manifest("z"),
+            "z/src/lib.rs": "#[test] fn z_t() {}\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert "has an entry ripple cannot read" in graph.tests_withheld["z/src/lib:z_t"]
+
+
+@needs_rust_parser
+def test_two_tables_for_one_target_make_the_file_a_target_twice_before_the_settings_are_asked(make_repo):
+    """`target_reason`'s answer for a target whose table is not one (`table is None`) is behind this: two tables of one name are two crates
+    of one file, which `TWICE` withholds first, so that branch is reached by no source (an equivalent mutant of it)."""
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x", '\n[[test]]\nname = "dup"\n\n[[test]]\nname = "dup"\nharness = false\n'),
+            "src/lib.rs": "pub fn f() {}\n",
+            "tests/dup.rs": "#[test] fn t() { x::f(); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "declared 2 times" in graph.tests_withheld["tests/dup:t"]
+
+
+@needs_rust_parser
+def test_a_test_a_resolved_edge_reaches_is_listed_once_even_with_a_call_ripple_could_not_resolve(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f"""\
+                {SYMBOL}
+                pub struct S;
+                impl S {{ pub fn g(&self) -> i32 {{ f() }} }}
+                pub fn make() -> S {{ S }}
+                #[cfg(test)] mod tests {{
+                    use super::*;
+                    #[test] fn both() {{ f(); let v = make(); v.g(); }}
+                }}
+                """,
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert [t["node_id"] for t in result["tests"]] == ["src/lib.rs::tests::both"]
+    assert "tests_not_listed" not in result
+
+
+@needs_rust_parser
+def test_a_function_a_named_test_may_call_by_its_name_is_not_named_again_as_uncalled(reach):
+    _, graph = reach
+    result = impact_of(graph, "ste")
+    assert {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"]} == {"dynd", "gen"}  # `test_one` and `test_two` are what `dynd` and `gen` call
+
+
+@needs_rust_parser
+def test_a_function_in_the_files_of_a_harness_false_program_that_nothing_calls_names_the_file_of_the_program(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("p", '\n[[example]]\nname = "e"\nharness = false\ntest = true\n'),
+            "src/lib.rs": f"{SYMBOL}\n",
+            "examples/e/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for run in table { run(); } }\n",
+            "examples/e/helper.rs": "pub fn run() { assert_eq!(p::f(), 1); }\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    [entry] = [e for e in result["tests_not_listed"] if e["file"] == "examples/e/helper.rs"]
+    assert "part of the program of `examples/e/main.rs`" in entry["reason"] and "harness = false" in entry["reason"]
+
+
+@needs_rust_parser
+def test_a_plain_function_beside_a_test_at_the_root_of_a_file_is_not_named_as_test_code(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("p"),
+            "src/lib.rs": f"{SYMBOL}\npub fn g() -> i32 {{ f() }}\n#[test] fn at_root() {{ assert_eq!(2 + 2, 4); }}\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert result["tests"] == [] and "tests_not_listed" not in result and [e["symbol"] for e in result["by_file"]["src/lib.rs"]] == ["src/lib:g"]
+
+
+@needs_rust_parser
+def test_a_test_in_a_bench_with_harness_false_is_not_compiled_as_a_test_and_says_so(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("p", '\n[[bench]]\nname = "c"\npath = "benches/c.rs"\nharness = false\ntest = true\n'),
+            "src/lib.rs": f"{SYMBOL}\n",
+            "benches/c.rs": "fn main() { assert_eq!(p::f(), 1); }\n#[test] fn never_compiled() { panic!(); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert "`harness = false`" in graph.tests_withheld["benches/c:never_compiled"] and "no libtest" in graph.tests_withheld["benches/c:never_compiled"]
+    assert "a bench target with `harness = false` and `test = true`" in graph.tests_withheld["benches/c:main"]
+
+
+@needs_rust_parser
+def test_a_module_file_declared_under_an_attribute_macro_withholds_its_tests(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f"{SYMBOL}\n#[serial_mod]\nmod m;\n",
+            "src/m.rs": "#[test] fn t() { assert_eq!(crate::f(), 1); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "attribute macro" in graph.tests_withheld["src/m:t"]
+
+
+@needs_rust_parser
+def test_a_module_under_a_cfg_attr_that_adds_an_attribute_macro_in_a_test_build_withholds_its_tests(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f"{SYMBOL}\n#[cfg_attr(test, serial_mod)]\nmod m {{ #[test] fn t() {{ assert_eq!(super::f(), 1); }} }}\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert graph.test_ids == {} and "attribute macro" in graph.tests_withheld["src/lib:m::t"]
+
+
+@needs_rust_parser
+def test_the_main_of_a_program_the_test_run_skips_is_not_named(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest(
+                "x",
+                '\n[[example]]\nname = "e2"\nharness = false\n'
+                '\n[[bin]]\nname = "nb"\npath = "src/nb.rs"\nharness = false\ntest = false\n'
+                '\n[[bench]]\nname = "b2"\npath = "benches/b2.rs"\nharness = false\n',
+            ),
+            "src/lib.rs": f"{SYMBOL}\n",
+            "src/nb.rs": "fn main() { assert_eq!(x::f(), 1); }\n",
+            "examples/e2.rs": "fn main() { assert_eq!(x::f(), 1); }\n",
+            "benches/b2.rs": "fn main() { assert_eq!(x::f(), 1); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert graph.tests_withheld == {} and graph.test_ids == {}
+
+
+@needs_rust_parser
+def test_a_module_under_an_attribute_macro_and_a_false_cfg_is_withheld_as_rewritten_not_as_not_compiled(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("x"),
+            "src/lib.rs": f"{SYMBOL}\n#[serial_mod]\n#[cfg(not(test))]\nmod m {{ #[test] fn t() {{ assert_eq!(super::f(), 1); }} }}\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    assert "an attribute macro may have rewritten" in graph.tests_withheld["src/lib:m::t"]  # the macro may drop the cfg: it is not known to be compiled out
+
+
+@needs_rust_parser
+def test_a_program_in_src_names_only_its_own_file_not_the_library_beside_it(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("p", '\n[[bin]]\nname = "hb"\npath = "src/hb.rs"\nharness = false\n'),
+            "src/lib.rs": f"{SYMBOL}\npub fn g() -> i32 {{ f() }}\n",
+            "src/hb.rs": "fn main() { let table: [fn() -> i32; 1] = [p::g]; for call in table { assert_eq!(call(), 1); } }\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert "tests_not_listed" not in result  # `g` is reached and nothing is known to call it, but it is the library's: `hb` has its modules in `src` too
+
+
+@needs_rust_parser
+def test_a_function_of_a_bench_program_with_harness_false_says_to_run_every_test_since_check_takes_no_bench_file(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("p", '\n[[bench]]\nname = "c"\npath = "benches/c/main.rs"\nharness = false\ntest = true\n'),
+            "src/lib.rs": f"{SYMBOL}\n",
+            "benches/c/main.rs": "mod helper;\nfn main() { let table: [fn(); 1] = [helper::run]; for run in table { run(); } }\n",
+            "benches/c/helper.rs": "pub fn run() { assert_eq!(p::f(), 1); }\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    [entry] = [e for e in result["tests_not_listed"] if e["file"] == "benches/c/helper.rs"]
+    assert "run every test (`check` with no arguments)" in entry["reason"] and "check benches/c/helper.rs" not in entry["reason"]

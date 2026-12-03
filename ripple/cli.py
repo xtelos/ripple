@@ -244,7 +244,7 @@ def format_impact(result: dict) -> str:
     if result["omitted_tests"]:
         lines.append(MORE.format(n=result["omitted_tests"], what="tests"))
     if result.get("tests_not_listed"):  # Go: callers that look like tests and have no id check can run, with why
-        lines.append(f"callers that look like tests but have no id `check` can run ({len(result['tests_not_listed'])}), the reason after each:")
+        lines.append(f"tests and test-binary code that reach it or may, and are not in the list above ({len(result['tests_not_listed'])}), the reason after each:")
         lines += [f"  {t['symbol']}  {t['file']}:{t['line']}  {t['reason']}" for t in result["tests_not_listed"]]
     if result.get("tests_not_listed_omitted"):
         lines.append(MORE.format(n=result["tests_not_listed_omitted"], what="tests without an id"))

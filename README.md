@@ -1215,11 +1215,17 @@ against the real toolchain (`tests/test_rs_impact_tests.py`, a workspace of fixt
   macro keeps the name libtest shows while another writes the test under a new one (`tests/test_rs_impact_tests.py` builds both).
   This is where the cost is on a repo that tests with tokio. A test a `macro_rules!` or `proptest!` writes is no function in any
   file: it is not a symbol, so it is neither listed nor named (a call in it that ripple cannot read shows under
-  `possible_missed_callers`). Doc tests are not read either: a doc test is a code block in a comment.
-- The target must be a lib, bin or test target with no `test = false` and no `harness = false` whose `required-features` are on by default,
-  or an example whose table sets `test = true` (`cargo test` builds the other examples and runs none of their tests). A bench or a build
-  script is never run by `check`. The `main` of a test target with `harness = false` is the test and has no name: when a question reaches it,
-  it is named with the file to pass to `check`.
+  `possible_missed_callers`). Doc tests are not read either: a doc test is a code block in a comment. Nor is a test in a file another
+  file pulls in with `include!` (no `mod` reaches it, so no crate reads it: `graph.unread` lists the file, and `impact` says nothing of it).
+- The target must be a lib, bin or test target with no `test = false` and no `harness = false` whose `required-features` are on by default
+  (an optional dependency that `default` names is a feature that is on), or an example whose table sets `test = true` (`cargo test`
+  builds the other examples and runs none of their tests). A bench is run by `cargo test` only when its table sets `test = true`: a bare
+  `check` runs it, but `check` takes no id and no file in a bench target, so its tests have no id. A build script is never run. The
+  `main` of a target with `harness = false` (a lib, a bin or a test target, and an example or a bench with `test = true`) is the test and
+  has no name: when a question reaches it, it is named with the file to pass to `check` (a bench has none to pass).
+- A crate root with `#![no_main]` (written, or added by a `cfg_attr` true in a test build; one a `cfg_attr` may add is withheld too) has no
+  libtest `main`: cargo fails to link its test binary or runs a `main` of its own that lists no tests, so its tests have no id. In a
+  module it does nothing.
 - The package must be a member of a workspace `cargo test --workspace` runs. One an `exclude` leaves out, a workspace of its own inside another's
   directory, and one the members list does not name are named instead (`check` runs them only when asked for them).
 - A function the crate compiles twice has no id: the same file is a module of two targets (`src/util.rs` under both `lib.rs` and
@@ -1237,6 +1243,28 @@ built): rs-bat lists 406 tests and withholds 122 (87 under a cfg ripple does not
 `cfg_attr`), rs-fd 155 and 33 (30 cfg, 3 macro), rs-mini-redis 1 and 14 (all `#[tokio::test]`), rs-ripgrep 503 and 74 (37 `#[bench]`, 36
 cfg, 1 `#[ignore]`), rs-serde 402 and 9 (8 cfg, 1 macro). Every id of the five goes through `check`'s own reading of the sources as exactly one
 test target (1467 of 1467); nothing was built.
+
+Where no edge proves that a test reaches the symbol, `tests_not_listed` also names what may, with the reason:
+
+- a test (one with an id, or withheld), or a function that only a test binary holds, with a call ripple could not resolve whose last name is
+  the symbol's or a reached caller's (`wrapper()` under `#[serial]`, a call in a macro of the file): the entry gives the call site, why
+  ripple could not resolve it and, for a test, its id or why it has none. A call that cannot be the symbol is left out: one the source shows is
+  of a local value, of a field or element that holds a closure, or of a const or static, a method call against a function, and a bare
+  name against an associated function (`Type::name` and `Self::name` are not bare). The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in a crate that cannot see the
+  symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are and to run every test.
+- a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
+  name that ripple could not resolve (a suite driven through `dyn` or a generic, a table of function pointers, a macro of the file, an
+  `.init_array` static, the program of a `harness = false` target): the entry names the file to pass to `check`. The graph holds no manifest,
+  so a test binary is read off the path and the ids: a path with a `tests` directory (or a `tests.rs`), the program of a `harness = false`
+  target (its root file and the files in its directory, but for a program rooted in `src`, whose modules lie among the library's: only its
+  root file), an inline module that holds a test. A helper in a file of another name that only a `#[cfg(test)] mod` reaches is not named.
+
+Not named, because the graph has no record of it: a test that takes the symbol as a value (`let p = f;`) and calls it through the value, a
+test in an `include!`d file, and a test that reaches a symbol through a helper of the repo whose own call ripple could not resolve.
+On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
+come from a call ripple could not resolve number a median of 0 to 1 (rs-ripgrep 1), a 90th percentile of 2 to 29 and a maximum of 3 to 116
+(rs-ripgrep 29 and 116, rs-serde 18 and 73, rs-bat 9 and 26, rs-fd 10 and 15, rs-mini-redis 2 and 3); no reached function came out of the
+second rule on any of them, 85 of the 250 symbols had any such entry and 6 had more than 40.
 
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format

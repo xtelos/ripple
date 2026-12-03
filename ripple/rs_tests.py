@@ -28,8 +28,11 @@ takes the id and runs exactly that test. Each rule below was measured against ca
   whether or as what the test is built (`test`, `ignore`, `bench`, `cfg`, `path`, an attribute macro), not for a lint, `no_std`
   or `feature`.
 - The target must be one `cargo test` builds with libtest and runs: a lib, a bin or a test target with no `test = false`, no
-  `harness = false` and every `required-features` on by default, or an example whose table says `test = true` (cargo test builds
-  an example and runs none of its tests otherwise). A bench or a build script is never run by check.
+  `harness = false` and every `required-features` on by default (`default` turns on an optional dependency it names, which is a
+  feature of its own), or an example whose table says `test = true` (cargo test builds an example and runs none of its tests
+  otherwise). A bench is built and run only when its table says `test = true` (a bare `check` runs it, and `check` takes no id and no
+  file in a bench target, so its tests have no id); a build script is never run. A crate root with `#![no_main]` (written, or added by
+  a `cfg_attr` true in a test build) has no libtest `main`: its tests have no id.
 - The package must be a member of a workspace `cargo test --workspace` runs: one an `exclude` leaves out, a workspace of its
   own inside another's directory, or one the members list does not name is withheld (check runs it only when asked for it).
 - A function the crate compiles twice is withheld: the same file is a module of two targets (`src/util.rs` under both
@@ -42,8 +45,16 @@ takes the id and runs exactly that test. Each rule below was measured against ca
 - A path check cannot carry (`::` in it, a leading `-` or `@`), and a file that is not in the directory of its package.
 
 Doc tests are not read: a doc test is a code block in a comment, not a symbol, so one that calls a symbol is neither listed
-nor named. The test a `harness = false` target is (its own `main`) is named when a question reaches it, with the file to pass
-to `check`.
+nor named. Nor is a test in a file another file pulls in with `include!` (no `mod` reaches it, so no crate reads it), nor one a
+`macro_rules!` writes. The test a `harness = false` target is (its own `main`; a lib, a bin, a test target, and an example or bench
+with `test = true`) is named when a question reaches it, with the file to pass to `check` (not for a bench: `check` takes none).
+
+What a question reaches that no edge proves is named by RustTestCollection.unlisted, so that a test that reaches the symbol is in a
+list: a test, or a function of a test binary, with a call ripple could not resolve whose name is the symbol's or a reached caller's
+(with the call site, left out where the source shows it cannot be the symbol), and a reached function of a test binary that no listed
+test is known to call (a suite driven through `dyn`, a table of functions, a macro, an `.init_array` static, a `harness = false`
+program), with the file to run. The graph holds no manifest, so "a test binary" is read off paths and ids: a `tests` directory, the
+program of a `harness = false` target, an inline module that holds a test.
 """
 
 from __future__ import annotations
@@ -74,7 +85,14 @@ CFG_UNKNOWN = (
     "{where} is under `#[cfg({cond})]`, and which tests exist then depends on a feature, the platform or the profile, "
     "which ripple does not evaluate (it evaluates `test`, `not`, `all` and `any`)"
 )
-ATTR_UNKNOWN = "{where} has `#[{written}]`, whose condition ripple cannot evaluate and whose payload may add `test`, `ignore` or a macro"
+ATTR_UNKNOWN = (
+    "{where} has `#[{written}]`, whose condition ripple cannot evaluate and whose payload may change whether the test is built or run "
+    "(`test`, `ignore`, `no_main`, a macro)"
+)
+NO_MAIN = (
+    "the crate root of {target} has `#![no_main]` in a test build: the test binary has no libtest `main`, so `cargo test` either "
+    "fails to link it or runs a `main` of its own that prints no list of tests, and `check` cannot run a test of it by name"
+)
 IGNORED = "marked `#[ignore]`: `cargo test` does not run it, and `check` refuses an ignored test it is asked for"
 REWRITTEN = "it is inside an item an attribute macro may have rewritten (ripple cannot read what the macro leaves)"
 SHADOWED = "`#[test]` may not be the standard library's here: {why}"
@@ -93,6 +111,10 @@ RETURN = (
     "`ExitCode`): rustc fails the build for any other type, so whether it runs is not known"
 )
 ONLY_BENCH = "its file is compiled only into {kinds}, and `check` runs neither"
+BENCH_TESTED = (
+    "its file is in the bench target {target}, whose table sets `test = true`: `cargo test` runs its tests and a bare `check` runs them "
+    "too, but `check` takes no id (and no file) in a bench target"
+)
 TWICE = (
     "the file is declared {count} times ({where}): `check` asks each target for the test and runs it in each that builds the file, "
     "so one id would run it once for each, and `cargo test` lists the name once for each"
@@ -112,15 +134,20 @@ ODD_PATH = "the path {rel} cannot be written in an id `check` takes (`::` in it,
 ELSEWHERE = "{rel} is not in the directory of the package {package} ({directory}), and `check` places a file by its directory"
 SAME_ID = "{count} functions of this file give the id {id}: one name declared {count} times in a module, which rustc rejects, so the target does not build"
 HARNESS_MAIN = (
-    "the `main` of {target}, a test target with `harness = false`: it is the test, and `cargo test` runs it as one program, "
+    "the `main` of {target}, a target with `harness = false`: it is the test, and `cargo test` runs it as one program, "
     "which has no test names to give. Pass its file ({file}) to `check` to run it"
 )
+HARNESS_BENCH = (
+    "the `main` of {target}, a bench target with `harness = false` and `test = true`: `cargo test` runs it as one program, which has no "
+    "test names to give, and a bare `check` runs it, but `check` takes no id (and no file) in a bench target"
+)
+HARNESS_MAIN_START = "the `main` of "  # how every reason above begins: unlisted reads a withheld function that starts so as a harness program
 
 INERT_HEADS = frozenset("allow warn deny forbid expect doc must_use inline cold deprecated track_caller".split())
 
 
 # what a `cfg_attr` whose condition is not known may add that changes whether, or under which name, a test is built and run
-MATTERS = frozenset({"test", "ignore", "bench", "cfg", "cfg_attr", "path"})
+MATTERS = frozenset({"test", "ignore", "bench", "cfg", "cfg_attr", "path", "no_main"})
 
 
 def is_test_macro(path: str) -> bool:
@@ -210,6 +237,7 @@ class Reading:
     cfgs: list[tuple[bool | None, str]] = field(default_factory=list)  # (value, text) of each cfg that governs the item
     unknown: list[str] = field(default_factory=list)  # a cfg_attr ripple cannot evaluate, with a payload that is not inert
     maybe_test: bool = False  # ... and a payload of it may be `test` or a macro that writes one
+    no_main: bool = False  # `#![no_main]`, written or added by a cfg_attr that is true in a test build (only the crate root's counts)
 
     def looks_like_test(self) -> bool:
         return self.test or self.bench or self.maybe_test or any(is_test_macro(m) for m in self.macros)
@@ -249,6 +277,8 @@ def read(attributes, src: bytes, tools: frozenset) -> Reading:
             out.ignore = True
         elif head == "should_panic":
             return
+        elif head == "no_main":
+            out.no_main = True
         elif macro_like(head, args, plain):
             out.macros.append(head or written)
         # anything else is inert, or a built-in that makes nothing conditional here (`path`, `no_std`, `macro_use`, `derive`)
@@ -293,7 +323,9 @@ def target_table(crate) -> dict | None:
 
 
 def enabled_features(manifest: dict) -> set[str]:
-    """The features a plain `cargo test` has on: `default` and what it enables."""
+    """The features a plain `cargo test` has on: `default` and what it enables. A plain name `default` lists that is no key of
+    `[features]` is an optional dependency, which cargo makes a feature of its own (`default = ["opt"]` with `opt = { optional = true }`),
+    and `dep/feat` turns the dependency `dep` on; `dep:name` and `dep?/feat` make no feature."""
     features = manifest.get("features")
     if not isinstance(features, dict):
         return set()
@@ -305,7 +337,17 @@ def enabled_features(manifest: dict) -> set[str]:
             continue
         seen.add(name)
         listed = features.get(name)
-        todo += [f for f in (listed if isinstance(listed, list) else []) if isinstance(f, str) and f in features]
+        for entry in listed if isinstance(listed, list) else []:
+            if not isinstance(entry, str) or entry.startswith("dep:"):
+                continue
+            if "/" in entry:
+                entry = entry.split("/", 1)[0]
+                if entry.endswith("?"):
+                    continue
+            if entry in features:
+                todo.append(entry)
+            else:
+                seen.add(entry)  # an optional dependency: its own feature
     return seen
 
 
@@ -334,7 +376,7 @@ def target_reason(crate) -> str | None:
     return None
 
 
-def workspace_reason(repo, pdir: str, name: str, data: dict[str, dict], packages: dict) -> str | None:
+def workspace_reason(repo, pdir: str, name: str, data: dict[str, dict], packages: dict, members_memo: dict | None = None) -> str | None:
     """Why `cargo test --workspace`, run where `check` runs it, may not include the package at `pdir`, None when it does.
 
     A member is a package the `members` list names or expands to, the root package, and (cargo's rule) every package that lies in
@@ -354,7 +396,12 @@ def workspace_reason(repo, pdir: str, name: str, data: dict[str, dict], packages
     if rs_modules._excluded(data[root], root, pdir):
         return OUTSIDE.format(package=name, why=f"`exclude` in {manifest} leaves it out (or has a glob that may)")
     table = data[root].get("workspace")
-    members = rs_modules._member_dirs(repo, root, table if isinstance(table, dict) else {})
+    if members_memo is not None and root in members_memo:
+        members = members_memo[root]
+    else:
+        members = rs_modules._member_dirs(repo, root, table if isinstance(table, dict) else {})  # a glob is expanded on disk: once for a workspace
+        if members_memo is not None:
+            members_memo[root] = members
     if None in members:
         return OUTSIDE.format(package=name, why=f"`members` in {manifest} has an entry ripple cannot read")
     member = {m for m in members if m is not None}
@@ -404,22 +451,44 @@ class Found:
     crate: object = None
 
 
-def chain_reading(instance: Instance, tools: frozenset) -> tuple[Reading, list[str]]:
+def chain_reading(instance: Instance, tools: frozenset, memo: dict | None = None) -> tuple[Reading, list[str]]:
     """What the attributes on the way from the crate root to the function's module say: each `mod` declaration's and each module's own
-    inner attributes. The second part says what ripple cannot read there (an inner attribute tree-sitter takes for a shebang)."""
+    inner attributes. The second part says what ripple cannot read there (an inner attribute tree-sitter takes for a shebang).
+    The result is shared by every function of the module when `memo` is given: do not change it (copy it with `_merge` first)."""
+    steps: list[tuple[Reading, list[str]]] = []
+    module = instance.module
+    while module is not None:
+        key = id(module)
+        if memo is None or key not in memo:
+            part = _module_step(module, tools)
+            if memo is not None:
+                memo[key] = part
+        else:
+            part = memo[key]
+        steps.append(part)
+        module = module.parent
+    out = Reading()
+    problems: list[str] = []
+    for reading, problem in steps:
+        _merge(out, reading)
+        problems += problem
+    return out, problems
+
+
+def _module_step(module, tools: frozenset) -> tuple[Reading, list[str]]:
+    """One module's part of chain_reading: its `mod` declaration's attributes, its own inner attributes (the crate root's `no_main` counts)."""
     from . import rs_indexer as ri
 
     out = Reading()
     problems: list[str] = []
-    module = instance.module
-    while module is not None:
-        if module.decl is not None and module.parent is not None:
-            _merge(out, read(rs_modules._attributes(module.decl), module.parent.src, tools))
-        inner = [c for c in module.node.named_children if c.type == "inner_attribute_item"]
-        _merge(out, read(inner, module.src, tools))
-        if module.node.type == "source_file" and ri.hidden_inner_attributes(module.node, module.src, tools):
-            problems.append(f"{module.file} begins with an inner attribute ripple cannot read")
-        module = module.parent
+    if module.decl is not None and module.parent is not None:
+        _merge(out, read(rs_modules._attributes(module.decl), module.parent.src, tools))
+    inner = [c for c in module.node.named_children if c.type == "inner_attribute_item"]
+    own = read(inner, module.src, tools)
+    own.no_main = own.no_main and module.parent is None  # `no_main` is a crate attribute: anywhere but the root it does nothing
+    _merge(out, own)
+    if module.node.type == "source_file" and ri.hidden_inner_attributes(module.node, module.src, tools):
+        problems.append(f"{module.file} begins with an inner attribute ripple cannot read")
     return out, problems
 
 
@@ -427,6 +496,7 @@ def _merge(into: Reading, part: Reading) -> None:
     into.macros += part.macros
     into.cfgs += part.cfgs
     into.unknown += part.unknown
+    into.no_main = into.no_main or part.no_main
 
 
 def signature_problem(node, src: bytes) -> tuple[str | None, str | None]:
@@ -534,8 +604,9 @@ def collect(repo, files, index, trees, parsed) -> tuple[dict[str, str], dict[str
             item = Found(index.final[key], name, file, node, src, reading, instances, placement)
             item.holders = holders if placement == "method" else []
             found.append(item)
+    memo: dict[str, dict] = {"chain": {}, "target": {}, "owner": {}, "workspace": {}, "members": {}}  # what is the same for every function of a module, a crate or a package
     for item in found:
-        _judge(item, repo, data, index, position_of, sites, package_dirs, packages)
+        _judge(item, repo, data, index, position_of, sites, package_dirs, packages, memo)
     broken = {id(item.crate): (item, BROKEN_TARGET) for item in found if item.broken is not None}
     for certain in (True, False):  # a build that certainly fails is the reason given, over one that may
         for item in found:
@@ -560,27 +631,56 @@ def collect(repo, files, index, trees, parsed) -> tuple[dict[str, str], dict[str
                 item.reason, item.ident = SAME_ID.format(count=len(items), id=ident), None
     ids = {item.sid: item.ident for item in found if item.ident is not None}
     withheld = {item.sid: item.reason for item in found if item.ident is None}
-    withheld.update(_harness_mains(index, data, repo))
+    withheld.update(_harness_mains(index, data, repo, packages, memo["members"]))
     return ids, withheld
 
 
-def _harness_mains(index, data, repo) -> dict[str, str]:
-    """The `main` of each test target with `harness = false`: it is the test, with no name to give."""
+def runs_in_cargo_test(crate) -> bool:
+    """Whether `cargo test` builds and runs this target: its `test` setting (cargo's default is on for a lib, a bin and a test target,
+    off for an example and a bench) is on, and every `required-features` is on by default."""
+    table = target_table(crate)
+    if not table:
+        return crate.kind in ("lib", "bin", "test")
+    test = table.get("test", crate.kind in ("lib", "bin", "test"))
+    required = table.get("required-features", [])
+    if test is not True or not isinstance(required, list) or not all(isinstance(f, str) for f in required):
+        return False
+    return all(f in enabled_features(crate.package.manifest) for f in required)
+
+
+def _bench_reason(instances) -> str:
+    """Why a function compiled only into bench and build targets has no id."""
+    for instance in instances:
+        crate = instance.ctx.crate
+        table = target_table(crate)
+        if crate.kind == "bench" and runs_in_cargo_test(crate):
+            label = f"{crate.kind} {crate.name} ({crate.root})"
+            return HARNESS_OFF.format(target=label) if table and table.get("harness", True) is False else BENCH_TESTED.format(target=label)
+    kinds = " and ".join(sorted({i.ctx.crate.kind for i in instances}))
+    return ONLY_BENCH.format(kinds=f"a {kinds} target")
+
+
+def _harness_mains(index, data, repo, packages, members_memo) -> dict[str, str]:
+    """The `main` of each target `cargo test` runs with `harness = false` (a lib, a bin, a test target, and an example or a bench whose
+    table sets `test = true`): it is the test, with no name to give."""
     out: dict[str, str] = {}
+    memo: dict[str, dict] = {}
     for ctx in index.ctxs:
         crate = ctx.crate
         table = target_table(crate)
-        if crate.kind != "test" or not table or table.get("harness", True) is not False or table.get("test") is False:
+        if crate.kind == "build" or not table or table.get("harness", True) is not False or not runs_in_cargo_test(crate):
             continue
-        if target_reason(crate) != HARNESS_OFF.format(target=f"{crate.kind} {crate.name} ({crate.root})"):
-            continue  # off for another reason too (features, test = false): not run at all
+        outside = workspace_reason(repo, crate.package.dir, crate.package.name, data, packages, members_memo) if crate.package.dir not in memo else memo[crate.package.dir]
+        memo[crate.package.dir] = outside
+        label = f"{crate.kind} {crate.name}"
+        text = outside or (HARNESS_BENCH if crate.kind == "bench" else HARNESS_MAIN).format(target=label, file=crate.root)
         for d in ctx.root.items.get("main", []) if ctx.root is not None else []:
             if d.kind == "fn" and d.key[0] == crate.root and d.key in index.final:
-                out[index.final[d.key]] = HARNESS_MAIN.format(target=f"{crate.kind} {crate.name}", file=crate.root)
+                out[index.final[d.key]] = text
     return out
 
 
-def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, packages) -> None:
+def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, packages, memo) -> None:
     """Decide one function that looks like a test: set `ident` (the id check takes), or `reason` (why it has none). The order is the
     order of what is certain: what the function is, where it is compiled, whether it is compiled, what it is run by."""
     reading = item.reading
@@ -599,7 +699,9 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
             scope = ctx.scopes.get(id(instance.module))
             if scope is None or index.shadow_problem(ctx, scope, "test") is not None:
                 continue
-            chain, problems = chain_reading(instance, ctx.tools)
+            shared, problems = chain_reading(instance, ctx.tools, memo["chain"])
+            chain = Reading()
+            _merge(chain, shared)
             for holder in item.holders:
                 _merge(chain, read(rs_modules._attributes(holder), instance.module.src, ctx.tools))
             _merge(chain, item.reading)
@@ -612,8 +714,7 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
         return
     pick = [i for i in item.instances if i.ctx.crate.kind not in ("bench", "build")]
     if not pick:
-        kinds = " and ".join(sorted({i.ctx.crate.kind for i in item.instances}))
-        item.reason = ONLY_BENCH.format(kinds=f"a {kinds} target")
+        item.reason = _bench_reason(item.instances)
         return
     if len(pick) > 1:
         where = ", ".join(sorted(f"{i.ctx.crate.kind} {i.ctx.crate.name}" + (f" as `{'::'.join(i.module.path)}`" if i.module.path else "") for i in pick))
@@ -622,7 +723,7 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
     instance = pick[0]
     ctx = instance.ctx
     crate = item.crate = ctx.crate
-    chain, problems = chain_reading(instance, ctx.tools)
+    chain, problems = chain_reading(instance, ctx.tools, memo["chain"])
     reading_cfgs = reading.cfgs
     if problems:
         item.reason = CFG_UNKNOWN.format(where="a module around it", cond=problems[0])
@@ -643,6 +744,9 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
             if value is None:
                 item.reason = CFG_UNKNOWN.format(where="a module around it, or its `mod` line,", cond=text)
                 return
+        if chain.no_main:
+            item.reason = NO_MAIN.format(target=f"{crate.kind} {crate.name} ({crate.root})")
+            return
     if item.reason is not None:
         return
     site = sites.get((position_of[id(ctx)], item.file, item.node.start_byte))
@@ -662,15 +766,21 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
     if reading.ignore:
         item.reason = IGNORED
         return
-    reason = target_reason(crate)
+    if id(crate) not in memo["target"]:
+        memo["target"][id(crate)] = target_reason(crate)
+    reason = memo["target"][id(crate)]
     if reason is not None:
         item.reason = reason
         return
-    owner = next((p for p in package_dirs if p == "" or item.file == p or item.file.startswith(p + "/")), None)
+    if item.file not in memo["owner"]:
+        memo["owner"][item.file] = next((p for p in package_dirs if p == "" or item.file == p or item.file.startswith(p + "/")), None)
+    owner = memo["owner"][item.file]
     if owner != crate.package.dir:
         item.reason = ELSEWHERE.format(rel=item.file, package=crate.package.name, directory=crate.package.dir or ".")
         return
-    reason = workspace_reason(repo, crate.package.dir, crate.package.name, data, packages)
+    if crate.package.dir not in memo["workspace"]:
+        memo["workspace"][crate.package.dir] = workspace_reason(repo, crate.package.dir, crate.package.name, data, packages, memo["members"])
+    reason = memo["workspace"][crate.package.dir]
     if reason is not None:
         item.reason = reason
         return
@@ -683,12 +793,184 @@ def _judge(item: Found, repo, data, index, position_of, sites, package_dirs, pac
     item.ident = f"{item.file}::" + "::".join((*instance.module.inline, item.name))
 
 
+# ---- what a question reaches that no listed test is known to call -------------------------------------------------
+
+UNRESOLVED_CALL = (
+    "calls `{call}` at {file}:{line}, which ripple could not resolve ({why}): if that is {what}, this reaches the symbol. {tail}"
+)
+OWN_ID = "It has the id `{ident}`, which `check` runs"
+NO_ID = "It has no id: {why}"
+IN_BINARY = "It is {where}, so which test runs it is not known: {how}"
+RUN_FILE = "run the file with `check {file}`"
+RUN_ALL = "run every test (`check` with no arguments), since `check` takes no file in a bench target"
+TOO_MANY = (
+    "{count} tests and functions of test binaries have a call named {names} that ripple could not resolve (the first is in {first}), so "
+    "any of them may reach the symbol, and a list would name the whole suite: run every test (`check` with no arguments)"
+)
+UNCALLED = (
+    "{what} is {where}, and no listed or withheld test is known to call it (within the depth asked) or to hold a call of its name "
+    "that ripple could not resolve, so which test runs it is not known (a suite called through `dyn` or a generic, a table of "
+    "functions, a macro, a static or an `.init_array` function that runs before `main`): {how}"
+)
+# reasons that say the callee is no function of the repo (a local value, a field, a const): such a call is not a candidate
+NOT_A_FUNCTION = ("LOCAL", "CALLS_VALUE", "CALLS_CONST")
+CAP = 40  # more tests than this with a call of a reached name that ripple could not resolve: one counted line, not the suite
+
+
+def module_path(sid: str) -> tuple[str, ...]:
+    """The inline modules a symbol id of a Rust file names before the symbol's own name (`src/lib:tests::deeper::deep` is (tests, deeper))."""
+    if ":" not in sid:
+        return ()
+    return tuple(sid.split(":", 1)[1].split("::")[:-1])
+
+
+def call_form(text: str) -> str:
+    """How an unresolved call is written: `method` (`x.name`), `path` (`m::name`, `Type::name`) or `bare` (`name`), by its last separator."""
+    found = re.search(r"(\.|::)[^.:]*$", text)
+    return "bare" if found is None else "method" if found.group(1) == "." else "path"
+
+
+def could_be(form: str, kind: str) -> bool:
+    """Whether a call written so may run a symbol of this kind: a method call runs a method (an associated function), a bare name a
+    function (never an associated one: that takes `Type::` or `Self::`), a path anything."""
+    if form == "method":
+        return kind == "method"
+    if form == "bare":
+        return kind != "method"
+    return True
+
+
 class RustTestCollection:
-    """The Rust profile's test collection: the ids the indexer decided on (Graph.test_ids), read per symbol."""
+    """The Rust profile's test collection: the ids the indexer decided on (Graph.test_ids), read per symbol, and what a question about
+    a symbol reaches that runs in a test binary with no test known to call it (`unlisted`)."""
 
     def __init__(self, graph: Graph):
         self.graph = graph
+        self._facts: tuple[dict[str, list[tuple[tuple[str, ...], str]]], list[tuple[str, bool]]] | None = None
 
     def node_ids(self, symbol_id: str) -> list[str]:
         found = self.graph.test_ids.get(symbol_id)
         return [found] if found else []
+
+    def facts(self) -> tuple[dict[str, list[tuple[tuple[str, ...], str]]], list[tuple[str, bool]]]:
+        """(file -> the (module path, name) of each test the graph holds in it, the root file of each `harness = false` program and whether
+        it is a bench target)."""
+        if self._facts is None:
+            hosts: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+            roots: list[tuple[str, bool]] = []
+            graph = self.graph
+            for sid in [*graph.test_ids, *graph.tests_withheld]:
+                symbol = graph.symbols.get(sid)
+                if symbol is not None:
+                    hosts.setdefault(symbol.file, []).append((module_path(sid), symbol.name))
+                    if graph.tests_withheld.get(sid, "").startswith(HARNESS_MAIN_START):
+                        roots.append((symbol.file, "a bench target" in graph.tests_withheld[sid]))
+            self._facts = (hosts, roots)
+        return self._facts
+
+    def in_binary(self, sid: str) -> tuple[str, str] | None:
+        """(where the symbol is, what to run), when it is in code that a test build holds and a normal build does not, as far as the graph shows
+        it: a file under a directory named `tests` or a module file named `tests` (test code by every convention, and for a top-level `tests`
+        directory by cargo's own: it is compiled only into test targets), the program of a `harness = false` target, or an inline module that
+        holds a test (a `mod tests`). `check` takes a file in all of these but a bench target, where only a bare `check` runs it."""
+        file = self.graph.symbols[sid].file
+        hosts, roots = self.facts()
+        parts = file.split("/")
+        run_file = RUN_FILE.format(file=file)
+        if "tests" in parts[:-1] or parts[-1] == "tests.rs":
+            return f"in `{file}`, a path named `tests`, which holds test code", run_file
+        for root, bench in roots:
+            # the modules of a crate root lie in its own directory (whatever the file is called). In `src` they lie among the library's, which are
+            # not this program's: only the root file itself is named there
+            directory = root.rsplit("/", 1)[0] if "/" in root else ""
+            if file == root or (directory.rsplit("/", 1)[-1] not in ("src", "") and file.startswith(directory + "/")):
+                return f"in `{file}`, which is part of the program of `{root}`, a target with `harness = false`", RUN_ALL if bench else run_file
+        here = module_path(sid)
+        for path, name in hosts.get(file, ()):
+            if path and here[: len(path)] == path:
+                return f"in `{file}`, in the module `{'::'.join(path)}` that holds the test `{name}`", run_file
+        return None
+
+    def unlisted(self, distance: dict[str, int], targets: set[str]) -> list[dict]:
+        """The `tests_not_listed` entries for what an impact answer reached (symbol id -> hops), beyond the functions the indexer withheld
+        (Graph.tests_withheld, which the query lists itself).
+
+        The invariant: a test that reaches the symbol is in a list. Where ripple has no edge to prove it, it names the test:
+          - a test (one with an id, or withheld), or a function of code only a test binary holds, with a call ripple could not resolve
+            whose last name is the symbol's or a reached caller's: the call site is named. A call that cannot be that symbol is left
+            out: a local value, a method call against a function, a bare name against an associated function;
+          - a reached function that runs in a test binary (see in_binary) and that no listed or withheld test is known to call, nor any
+            function with a call of its name: the file is named, for the suites that reach it through `dyn` or generics, a table of
+            functions, a macro, a static or an `.init_array` function, a `harness = false` program.
+        """
+        from . import rs_indexer as ri
+        from .queries import _called_name
+
+        from .registry import writes_colon_members
+
+        graph = self.graph
+        rust = {sid for sid in distance if sid in graph.symbols and writes_colon_members(graph.symbols[sid].file)}
+        here = {t for t in targets if t in graph.symbols and writes_colon_members(graph.symbols[t].file)} | rust
+        by_name: dict[str, list[tuple[str, int]]] = {}
+        for sid in here:
+            by_name.setdefault(graph.symbols[sid].name, []).append((sid, distance.get(sid, 0)))
+        proven = {getattr(ri, name) for name in NOT_A_FUNCTION}
+        listed = {sid for sid in rust if sid in graph.test_ids or sid in graph.tests_withheld}
+        found: dict[str, list[tuple[int, int, object, list[tuple[str, int]]]]] = {}  # caller -> (hops, line, call, candidates) of each call
+        for u in graph.unresolved:
+            if u.reason in proven:
+                continue
+            name = _called_name(u.text, u.file)
+            if name not in by_name or u.caller in distance or u.caller in targets or u.caller not in graph.symbols:
+                continue
+            candidates = [(sid, hops) for sid, hops in by_name[name] if could_be(call_form(u.text), graph.symbols[sid].kind)]
+            if candidates and (u.caller in graph.test_ids or u.caller in graph.tests_withheld or self.in_binary(u.caller) is not None):
+                found.setdefault(u.caller, []).append((min(h for _, h in candidates), u.line, u, candidates))
+        entries: dict[str, dict] = {}
+        for caller, calls in found.items():
+            hops, _, u, candidates = min(calls, key=lambda c: (c[0], c[1]))
+            ranked = sorted(candidates, key=lambda c: (c[1], c[0]))
+            what = ", or ".join(f"`{sid}`" + (f" ({h} hop{'s' if h != 1 else ''} from the symbol)" if h else "") for sid, h in ranked[:2])
+            if len(candidates) > 2:
+                what += f", or one of {len(candidates) - 2} more"
+            if caller in graph.test_ids:
+                tail = OWN_ID.format(ident=graph.test_ids[caller]) + "."
+            elif caller in graph.tests_withheld:
+                tail = NO_ID.format(why=graph.tests_withheld[caller])
+            else:
+                where, how = self.in_binary(caller)
+                tail = IN_BINARY.format(where=where, how=how) + "."
+            if len(calls) > 1:
+                tail += f" ({len(calls) - 1} more such call{'s' if len(calls) > 2 else ''} in it.)"
+            entries[caller] = {
+                "symbol": caller, "line": u.line, "distance": hops + 1, "file": u.file,
+                "reason": UNRESOLVED_CALL.format(call=u.text, file=u.file, line=u.line, why=u.reason.rstrip("."), what=what, tail=tail),
+            }
+        if len(entries) > CAP:
+            first = min(entries.values(), key=lambda e: (e["distance"], e["symbol"]))
+            names = sorted({_called_name(c[2].text, c[2].file) for calls in found.values() for c in calls})
+            shown = ", ".join(f"`{n}`" for n in names[:3]) + (f" and {len(names) - 3} more names" if len(names) > 3 else "")
+            entries = {
+                "": {
+                    "symbol": f"({len(entries)} tests and functions of test binaries)", "line": first["line"],
+                    "distance": first["distance"], "file": first["file"],
+                    "reason": TOO_MANY.format(count=len(entries), names=shown, first=f"{first['file']}:{first['line']}"),
+                }
+            }
+        covered = set(listed) | {sid for calls in found.values() for _, _, _, cands in calls for sid, _ in cands}
+        stack = list(covered)
+        while stack:  # a function a covered symbol calls is run by it
+            for edge in graph.callees_index.get(stack.pop(), ()):
+                if edge.callee in distance and edge.callee not in covered:
+                    covered.add(edge.callee)
+                    stack.append(edge.callee)
+        for sid in sorted(rust, key=lambda s: (distance[s], s)):
+            symbol = graph.symbols[sid]
+            found_in = None if sid in covered else self.in_binary(sid)
+            if found_in is not None:
+                what = "a module's initializers" if symbol.kind == "module" else f"`{symbol.name}`"
+                entries[sid] = {
+                    "symbol": sid, "line": symbol.line, "distance": distance[sid], "file": symbol.file,
+                    "reason": UNCALLED.format(what=what, where=found_in[0], how=found_in[1]),
+                }
+        return list(entries.values())
