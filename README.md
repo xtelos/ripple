@@ -1252,6 +1252,11 @@ Where no edge proves that a test reaches the symbol, `tests_not_listed` also nam
   of a local value, of a field or element that holds a closure, or of a const or static, a method call against a function, and a bare
   name against an associated function (`Type::name` and `Self::name` are not bare). The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in a crate that cannot see the
   symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are and to run every test.
+- a test (one with an id, or withheld) that reaches, by edges and up to 5 calls of the repo, a function with such a call, whatever the
+  function is (`fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`; the helper may be in another crate): the entry
+  names the helper, the call site and how many calls lead to it. The search is one round: the name of a function with such a call does
+  not join the names looked for, so a test that reaches the symbol only through a function whose call is of that name is not named
+  (joining them names the whole suite: on rs-ripgrep 36 of 50 symbols, a median of 519 tests).
 - a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
   name that ripple could not resolve (a suite driven through `dyn` or a generic, a table of function pointers, a macro of the file, an
   `.init_array` static, the program of a `harness = false` target): the entry names the file to pass to `check`. The graph holds no manifest,
@@ -1259,12 +1264,15 @@ Where no edge proves that a test reaches the symbol, `tests_not_listed` also nam
   target (its root file and the files in its directory, but for a program rooted in `src`, whose modules lie among the library's: only its
   root file), an inline module that holds a test. A helper in a file of another name that only a `#[cfg(test)] mod` reaches is not named.
 
-Not named, because the graph has no record of it: a test that takes the symbol as a value (`let p = f;`) and calls it through the value, a
-test in an `include!`d file, and a test that reaches a symbol through a helper of the repo whose own call ripple could not resolve.
+Not named: a test that takes the symbol as a value (`let p = f;`) and calls it through the value, and a test in an `include!`d file (the
+graph has no record of either), and a test that reaches the symbol only through a function whose unresolved call is of the name of
+another such function (the one-round limit above).
 On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
-come from a call ripple could not resolve number a median of 0 to 1 (rs-ripgrep 1), a 90th percentile of 2 to 29 and a maximum of 3 to 116
-(rs-ripgrep 29 and 116, rs-serde 18 and 73, rs-bat 9 and 26, rs-fd 10 and 15, rs-mini-redis 2 and 3); no reached function came out of the
-second rule on any of them, 85 of the 250 symbols had any such entry and 6 had more than 40.
+come from a call ripple could not resolve, in a test or in a function a test reaches, number a median of 0 to 2 (rs-ripgrep 2), a 90th
+percentile of 3 to 114 and a maximum of 14 to 135 (rs-ripgrep 114 and 135, rs-serde 21 and 73, rs-bat 9 and 81, rs-fd 10 and 15,
+rs-mini-redis 3 and 14); 18 of the 250 symbols gave more than 40 (rs-ripgrep 13, rs-bat 3, rs-serde 2), which are printed as one line that
+says to run every test; no reached function came out of the second rule on any of them. One `impact` query takes about 70 ms of CPU on
+rs-ripgrep (50 before this rule) and about 1 ms on 150 crates with 6000 tests.
 
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format

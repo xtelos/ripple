@@ -1464,7 +1464,7 @@ def test_a_test_a_resolved_edge_reaches_is_listed_once_even_with_a_call_ripple_c
 def test_a_function_a_named_test_may_call_by_its_name_is_not_named_again_as_uncalled(reach):
     _, graph = reach
     result = impact_of(graph, "ste")
-    assert {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"]} == {"dynd", "gen"}  # `test_one` and `test_two` are what `dynd` and `gen` call
+    assert {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"]} == {"dynd", "gen", "generic"}  # `test_one` and `test_two` are what `dynd` and `gen` call, and `generic` calls `gen`
 
 
 @needs_rust_parser
@@ -1591,3 +1591,238 @@ def test_a_function_of_a_bench_program_with_harness_false_says_to_run_every_test
     result = queries.impact(build_graph(repo, RUST), "f")
     [entry] = [e for e in result["tests_not_listed"] if e["file"] == "benches/c/helper.rs"]
     assert "run every test (`check` with no arguments)" in entry["reason"] and "check benches/c/helper.rs" not in entry["reason"]
+
+
+# ---- round 3: a test that reaches a function with a call ripple could not resolve ---------------------------------------
+#
+# `fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`: the unresolved call is in a function that is no test,
+# and the test reaches that function by edges. `impact` names the test, the helper and the call.
+
+HL = {
+    "Cargo.toml": manifest("hl"),
+    "src/lib.rs": f"""\
+        {FLEX.replace("f()", "f_hl()")}
+        pub struct S;
+        impl S {{
+            pub fn wrapper_hl(&self) -> i32 {{ f_hl() }}
+            pub fn via_hl(&self) {{ let v = mk_hl(); assert_eq!(v.wrapper_hl(), 1); }}
+        }}
+        pub fn mk_hl() -> S {{ S }}
+        fn helper_hl() {{ let v = mk_hl(); assert_eq!(v.wrapper_hl(), 1); }}
+        fn helper2_hl() {{ helper_hl(); }}
+        fn outer_hl() {{ let v = mk_hl(); v.via_hl(); }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn one_deep() {{ helper_hl(); }}
+            #[test] fn two_deep() {{ helper2_hl(); }}
+            #[test] fn by_name_of_helper() {{ outer_hl(); }}
+            #[test] fn unrelated() {{ assert_eq!(2 + 2, 4); }}
+        }}
+        """,
+}
+HL2 = {
+    "Cargo.toml": manifest("hl2", '\n[dependencies]\nhl = { path = "../hl" }\n'),
+    "src/lib.rs": "pub fn across_hl2() { let v = hl::mk_hl(); assert_eq!(v.wrapper_hl(), 1); }\n",
+}
+HL3 = {
+    "Cargo.toml": manifest("hl3", '\n[dependencies]\nhl2 = { path = "../hl2" }\n'),
+    "src/lib.rs": "\n",
+    "tests/across.rs": "#[test] fn across_t() { hl2::across_hl2(); }\n#[test] fn unrelated_three() { assert_eq!(2 + 2, 4); }\n",
+}
+HELPERS = {"Cargo.toml": '[workspace]\nmembers = ["hl", "hl2", "hl3"]\nresolver = "2"\n', **files_of(hl=HL, hl2=HL2, hl3=HL3)}
+
+
+@pytest.fixture(scope="module")
+def helpers(tmp_path_factory):
+    repo = write(tmp_path_factory.mktemp("helpers"), HELPERS)
+    return repo, build_graph(repo, RUST)
+
+
+@needs_rust_parser
+def test_a_test_that_reaches_a_function_with_an_unresolved_call_that_may_be_the_symbol_is_named_with_the_helper_and_the_call(helpers):
+    _, graph = helpers
+    result = queries.impact(graph, "hl/src/lib:f_hl", limit=1000)
+    by_test = {graph.symbols[e["symbol"]].name: e for e in result["tests_not_listed"]}
+    assert {"one_deep", "two_deep", "across_t"} <= set(by_test)
+    assert "unrelated" not in by_test and "unrelated_three" not in by_test
+    one, two, across = by_test["one_deep"], by_test["two_deep"], by_test["across_t"]
+    assert "`hl/src/lib:helper_hl`" in one["reason"] and "`v.wrapper_hl` at hl/src/lib.rs:" in one["reason"] and "1 call of the repo lead" in one["reason"]
+    assert "2 calls of the repo lead" in two["reason"] and "`hl/src/lib:helper_hl`" in two["reason"]
+    assert across["file"] == "hl2/src/lib.rs" and "`hl2/src/lib:across_hl2`" in across["reason"] and "It has the id `hl3/tests/across.rs::across_t`" in across["reason"]
+    assert result["tests"] == []  # no edge proves any of them
+
+
+@needs_rust_parser
+def test_the_walk_is_one_round_and_the_name_of_a_possibly_reaching_function_joins_the_search_only_when_it_repeats(helpers, monkeypatch):
+    """Repeating names the whole suite on rs-ripgrep (36 of 50 symbols, median 519 entries), so one round is what ships: `by_name_of_helper`
+    reaches `via_hl`, which has the unresolved call, only through `outer_hl`, whose own call is of the name `via_hl`."""
+    from ripple import rs_tests
+
+    _, graph = helpers
+    one_round = {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "hl/src/lib:f_hl", limit=1000)["tests_not_listed"]}
+    assert "by_name_of_helper" not in one_round and {"one_deep", "two_deep"} <= one_round
+    monkeypatch.setattr(rs_tests, "REPEAT", True)
+    repeated = {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "hl/src/lib:f_hl", limit=1000)["tests_not_listed"]}
+    assert "by_name_of_helper" in repeated
+
+
+@needs_rust_parser
+def test_the_walk_from_a_possibly_reaching_function_to_a_test_is_as_long_as_the_limit_says(make_repo, monkeypatch):
+    from ripple import rs_tests
+
+    chain = "".join(f"fn h{i}() {{ h{i - 1}(); }}\n" for i in range(1, 8))
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("w"),
+            "src/lib.rs": f"{SYMBOL}\npub struct S;\nimpl S {{ pub fn go(&self) {{ f(); }} }}\npub fn mk() -> S {{ S }}\nfn h0() {{ let v = mk(); v.go(); }}\n{chain}"
+            "#[test] fn near() { h2(); }\n#[test] fn far() { h7(); }\n",
+        }
+    )
+    graph = build_graph(repo, RUST)
+    got = {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "f", limit=1000)["tests_not_listed"]}
+    assert "near" in got and "far" not in got  # h7 is 7 calls from h0
+    monkeypatch.setattr(rs_tests, "WALK_DEPTH", 8)
+    assert "far" in {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "f", limit=1000)["tests_not_listed"]}
+
+
+@needs_rust_parser
+def test_a_function_with_an_unresolved_call_that_cannot_be_the_symbol_does_not_name_the_tests_that_reach_it(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("w"),
+            "src/lib.rs": f"{SYMBOL}\npub struct S;\npub fn mk() -> S {{ S }}\nfn helper() {{ let v = mk(); v.f(); let f = || 1; f(); }}\n#[test] fn t() {{ helper(); }}\n",
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert "tests_not_listed" not in result  # a method call against a function, and a local value
+
+
+@needs_rust_parser
+@needs_cargo
+@pytest.mark.parametrize("package", ["hl", "hl3"])
+def test_with_the_symbol_broken_the_tests_that_reach_it_through_a_helper_are_in_a_list(helpers, cargo_env, package):
+    repo, graph = helpers
+    assert cargo_failures(repo, package, broken=False)[0] == 0
+    _, failed, _ = cargo_failures(repo, package, broken=True)
+    assert {name.split("::")[-1] for name in failed} >= ({"one_deep", "two_deep", "by_name_of_helper"} if package == "hl" else {"across_t"})
+    result = queries.impact(graph, "hl/src/lib:f_hl", limit=1000)
+    names = {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"]} | {graph.symbols[t["symbol"]].name for t in result["tests"]}
+    # KNOWN-WRONG: `by_name_of_helper` reaches the symbol through `outer_hl`, whose own call is of the name `via_hl`, a possibly reaching function:
+    # one round does not join that name (repeating names the whole suite on rs-ripgrep). It is the only failing test left out.
+    assert [n for n in failed if n.split("::")[-1] not in names] == (["tests::by_name_of_helper"] if package == "hl" else [])
+
+
+@needs_rust_parser
+def test_a_python_file_in_a_tests_directory_is_not_read_by_the_rust_rules(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("m"),
+            "src/lib.rs": f"{SYMBOL}\npub struct S;\nimpl S {{ pub fn wrapper(&self) {{ f(); }} }}\n",
+            "tests/test_py.py": "def test_x(obj):\n    obj.wrapper()\n",
+        }
+    )
+    from ripple.cache import load_repo
+
+    graph = load_repo(repo).graph
+    assert any(s.file == "tests/test_py.py" for s in graph.symbols.values())  # the Python file is in the graph
+    assert any(u.file == "tests/test_py.py" for u in graph.unresolved)
+    result = queries.impact(graph, "src/lib:f")
+    assert "tests_not_listed" not in result
+
+
+def _old_unlisted(self, distance, targets):
+    """`_Collections.unlisted` as it was before it asked the language of the targets (the languages of the reached callers only)."""
+    by_language: dict = {}
+    for sid, hops in distance.items():
+        profile = queries._profile_of(self.graph.symbols[sid], self.profile)
+        by_language.setdefault(profile.name, (profile, {}))[1][sid] = hops
+    found: list = []
+    for name, (profile, reached) in by_language.items():
+        if name not in self.built:
+            self.built[name] = profile.test_collection(self.graph)
+        method = getattr(self.built[name], "unlisted", None)
+        if method is not None:
+            found += method(reached, targets)
+    return found
+
+
+LANGUAGE_REPOS = {
+    "PYTHON": (
+        {"lib.py": "def add(a, b):\n    return a + b\n\ndef twice(n):\n    return add(n, n)\n", "test_lib.py": "from lib import add, twice\n\ndef test_add():\n    assert add(1, 2) == 3\n\ndef test_twice():\n    assert twice(2) == 4\n"},
+        (),
+    ),
+    "GO": (
+        {
+            "go.mod": "module example.com/m\n\ngo 1.21\n",
+            "m.go": "package m\n\nfunc Add(a, b int) int { return a + b }\n\nfunc Twice(n int) int { return Add(n, n) }\n\nfunc init() { Add(0, 0) }\n",
+            "m_test.go": 'package m\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) { Add(1, 2) }\n\nfunc TestMain(m *testing.M) { Twice(1) }\n',
+        },
+        ("go_parser",),
+    ),
+    "TYPESCRIPT": (
+        {"src/util.ts": "export function add(a: number, b: number) { return a + b }\n", "src/use.ts": "import { add } from './util'\nexport function twice(n: number) { return add(n, n) }\n"},
+        ("tree_sitter_typescript",),
+    ),
+    "JAVA": (
+        {"src/main/java/m/Cart.java": "package m;\npublic class Cart { public int add(int a, int b) { return a + b; } public int twice(int n) { return add(n, n); } }\n"},
+        ("tree_sitter_java",),
+    ),
+}
+
+
+@pytest.mark.parametrize("language", sorted(LANGUAGE_REPOS))
+def test_asking_the_language_of_the_symbol_too_changes_no_answer_of_python_go_typescript_or_java(make_repo, monkeypatch, language):
+    from ripple import profile as profiles
+
+    files, parsers = LANGUAGE_REPOS[language]
+    for module in parsers:
+        pytest.importorskip("tree_sitter_go" if module == "go_parser" else module)
+    graph = build_graph(make_repo(files), getattr(profiles, language))
+    symbols = sorted(sid for sid, s in graph.symbols.items() if s.kind != "module")
+    assert symbols
+    new = {sid: queries.impact(graph, sid, limit=1000) for sid in symbols}
+    monkeypatch.setattr(queries._Collections, "unlisted", _old_unlisted)
+    old = {sid: queries.impact(graph, sid, limit=1000) for sid in symbols}
+    assert new == old
+    assert any(r["affected"] for r in new.values())  # not vacuous: some symbol has callers, and some has none
+    assert any(not r["affected"] for r in new.values())
+
+
+@needs_rust_parser
+def test_a_test_a_reached_function_leads_to_is_not_named_again_through_a_helper_that_function_calls(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("w"),
+            "src/lib.rs": f"""\
+                {SYMBOL}
+                pub struct S;
+                impl S {{ pub fn go(&self) {{ f(); }} }}
+                pub fn mk() -> S {{ S }}
+                fn h() {{ let v = mk(); v.go(); }}
+                fn g() {{ f(); h(); }}
+                #[test] fn t() {{ g(); }}
+                """,
+        }
+    )
+    result = queries.impact(build_graph(repo, RUST), "f")
+    assert [t["node_id"] for t in result["tests"]] == ["src/lib.rs::t"]
+    assert "tests_not_listed" not in result  # `t` is listed: reaching `h` as well names it nowhere again
+
+
+@needs_rust_parser
+def test_a_test_with_a_call_of_its_own_ripple_could_not_resolve_is_named_at_that_call_not_at_a_helper_it_also_reaches(make_repo):
+    repo = make_repo(
+        {
+            "Cargo.toml": manifest("w"),
+            "src/lib.rs": f"""\
+                {SYMBOL}
+                pub struct S;
+                impl S {{ pub fn go(&self) {{ f(); }} }}
+                pub fn mk() -> S {{ S }}
+                fn h() {{ let v = mk(); v.go(); }}
+                #[test] fn t() {{ let v = mk(); v.go(); h(); }}
+                """,
+        }
+    )
+    [entry] = queries.impact(build_graph(repo, RUST), "f")["tests_not_listed"]
+    assert entry["reason"].startswith("calls `v.go`")
