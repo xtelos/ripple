@@ -432,7 +432,7 @@ def test_a_typescript_file_importing_a_skipped_file_is_unresolved_too(make_repo)
     assert graph.edges == [] and graph.external_calls == 0
 
 
-def test_a_skipped_directory_of_a_package_or_a_data_file_is_still_a_package(make_repo):
+def test_a_skipped_directory_of_a_package_or_a_json_file_is_still_a_package_and_an_image_is_not(make_repo):
     repo = make_repo(
         {
             "node_modules/p/y.js": "exports.f = 1;\n",
@@ -445,7 +445,9 @@ def test_a_skipped_directory_of_a_package_or_a_data_file_is_still_a_package(make
         }
     )
     graph = graph_of(repo)
-    assert graph.external_calls == 3 and graph.edges == [] and graph.unresolved == []
+    # the package and the JSON file are outside the repo's code; Node's require runs the `.svg` as JavaScript, so that call is unresolved
+    assert graph.external_calls == 2 and graph.edges == [] and [u.line for u in graph.unresolved] == [6]
+    assert ".lib/logo.svg" in graph.unresolved[0].reason
 
 
 def test_a_symlink_in_node_modules_to_a_directory_of_the_repo_is_unresolved(make_repo):
