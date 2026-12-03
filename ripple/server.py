@@ -65,7 +65,8 @@ may_be_called_through_interface, impact under may_be_reached_through_interface a
 may_dispatch_to, each worded as "may", with a note that the list is never complete (a type from outside
 the repo can satisfy the interface) and that the call itself stays unresolved; kinds=implements asks for
 only these, kinds=calls leaves them out. In Rust,
-every method call x.m() is unresolved for now, and so is a call under a #[cfg], under an
+a method call x.m() is an edge only when the receiver is self or a name whose type the source writes as a
+type of the repo, and every other method call is unresolved, and so is a call under a #[cfg], under an
 attribute macro or beside a macro that may define names: read their reasons. In Java, a
 call a supertype from outside the repo could answer, an overload the written argument
 types do not settle, and a call through an interface from outside the repo that a repo

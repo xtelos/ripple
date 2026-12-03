@@ -56,7 +56,7 @@ list: a test, or a function of a test binary, with a call ripple could not resol
 (with the call site, left out where the source shows it cannot be the symbol), and a reached function of a test binary that no listed
 test is known to call (a suite driven through `dyn`, a table of functions, a macro, an `.init_array` static, a `harness = false`
 program), with the file to run; and a test that reaches by edges (5 calls at most) any function, test or not, with such a call, naming the
-function (one round: the name of that function does not join the search, see REPEAT). The graph holds no manifest, so "a test binary" is read off paths and ids: a `tests` directory, the
+function (one round names them; the repeating search to a fixed point only counts what that round did not name, in one entry: see REPEAT). The graph holds no manifest, so "a test binary" is read off paths and ids: a `tests` directory, the
 program of a `harness = false` target, an inline module that holds a test.
 """
 
@@ -817,6 +817,11 @@ TOO_MANY = (
     "{count} tests and functions of test binaries may reach the symbol through calls named {names} that ripple could not resolve (the "
     "first is at {first}), so a list would name the whole suite and ripple cannot narrow it: run every test (`check` with no arguments)"
 )
+MORE_TESTS = (
+    "{count} more {tests} may reach the symbol through two or more calls ripple could not resolve (the first is {test}, through the call `{call}` at {at}): "
+    "run every test (`check` with no arguments)"
+)
+TOO_MANY_LATER = "; {count} of them reach it only through two or more calls ripple could not resolve (the first is {test}, through the call `{call}` at {at})"
 NO_ID_OF_THEM = (
     "; {count} of them have no id, and a bare `check` does not run some of those (a `#[ignore]`d test, a package outside the workspace, "
     "a test under a cfg ripple cannot evaluate)"
@@ -839,7 +844,7 @@ PAREN_WHY = "the callee is a path written in parentheses, `(w)()`, which ripple 
 PLAIN_PATH = re.compile(r"(?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*")
 RAW = re.compile(r"\br#(?=[A-Za-z_])")
 REPEAT = False  # True: the name of a possibly reaching function joins the names looked for, until none is new. Measured: on rs-ripgrep that
-# names the whole suite for 36 of 50 symbols (median 519 entries), so the walk is one round
+# names the whole suite for 36 of 50 symbols (median 519 entries), so the walk names one round and the later rounds are only counted (MORE_TESTS)
 # What `impact` cannot name for Rust, said once: README (Rust tests in `impact`), the server's instructions and `impact` tool text and the CLI print THIS
 # list, and tests/test_rs_impact_tests.py pins each item against all four. A test that reaches the symbol through one of these is in no list.
 LIMITS = (
@@ -850,7 +855,7 @@ LIMITS = (
     "a main imported from another file",
     "implicit calls (operators, Drop, Display, `?`, into, parse, iterator methods, derived impls, lazy statics)",
     "a test that starts the crate's binary",
-    "the one-round search (a function whose unresolved call has the name of another such function is not followed)",
+    "the search past one round (a test that reaches the symbol only through two or more calls ripple could not resolve is counted in one line, not named)",
     "renamed imports (`use .. as ..`)",
 )
 RUST_LIMITS = "A Rust test can reach the symbol and be in no list when it does so through " + "; ".join(LIMITS) + ", and everything is within the depth asked."
@@ -1015,34 +1020,68 @@ class RustTestCollection:
                 text = callee_text(u.text, u.reason, value, const) if rust_file else None
                 if text is not None:
                     by_called.setdefault(_CALLED_RUST.split(text)[-1], []).append((u, text))  # the name its text ends with, as queries._called_name reads a Rust file's
-        by_name: dict[str, list[tuple[str, int]]] = {}
-        for sid in here:
-            by_name.setdefault(graph.symbols[sid].name, []).append((sid, distance.get(sid, 0)))
         # Every function, test or not, with a call ripple could not resolve that may be the symbol or a reached caller ("possibly reaching").
-        # With REPEAT, the name of each such function joins the names looked for (a call of it may reach the symbol too), until none is new.
-        found: dict[str, list[tuple[int, int, object, list[tuple[str, int]], str]]] = {}  # caller -> (hops, line, call, candidates, callee looked up) of each call
-        held: dict[str, list[tuple[str, str]]] = {}  # a reached function -> (name, callee looked up) of its calls that may be the symbol or a reached caller
-        fresh = list(by_name)
-        for _ in range(MAX_ROUNDS if REPEAT else 1):
-            added: list[str] = []
-            for name in fresh:
-                for u, text in by_called.get(name, ()):
-                    candidates = [(sid, hops) for sid, hops in by_name[name] if could_be(call_form(text), graph.symbols[sid].kind)]
-                    if not candidates:
-                        continue
-                    if u.caller in distance:  # reached by edges already: its test, if it is one, is listed, but what its call may run is run
-                        held.setdefault(u.caller, []).append((name, text))
-                    if u.caller in distance or u.caller in targets or u.caller in found and any(c[2] is u for c in found[u.caller]):
-                        continue
-                    new = u.caller not in found
-                    found.setdefault(u.caller, []).append((min(h for _, h in candidates), u.line, u, candidates, text))
-                    if new and not is_test(u.caller):  # a test is called by nothing: its name is no name to look for
-                        symbol = graph.symbols[u.caller]
-                        by_name.setdefault(symbol.name, []).append((u.caller, min(h for _, h in candidates) + 1))
-                        added.append(symbol.name)
-            fresh = sorted(set(added))
-            if not fresh:
-                break
+        # In each further round the name of each such function that is no test joins the names looked for (a call of it may reach the symbol too).
+        forms: dict[int, str] = {}  # how a matched call is written, asked once
+
+        def search(rounds: int):
+            by_name: dict[str, list[tuple[str, int]]] = {}
+            for sid in here:
+                by_name.setdefault(graph.symbols[sid].name, []).append((sid, distance.get(sid, 0)))
+            found: dict[str, list[tuple[int, int, object, list[tuple[str, int]], str]]] = {}  # caller -> (hops, line, call, candidates, callee looked up) of each call
+            held: dict[str, list[tuple[str, str]]] = {}  # a reached function -> (name, callee looked up) of its calls that may be the symbol or a reached caller
+            fresh = list(by_name)
+            first = None  # what the first round alone found: copied before the next round adds to it
+            for _ in range(rounds):
+                added: list[str] = []
+                for name in fresh:
+                    for u, text in by_called.get(name, ()):
+                        form = forms.get(id(u))
+                        if form is None:
+                            form = forms[id(u)] = call_form(text)
+                        candidates = [(sid, hops) for sid, hops in by_name[name] if could_be(form, graph.symbols[sid].kind)]
+                        if not candidates:
+                            continue
+                        if u.caller in distance:  # reached by edges already: its test, if it is one, is listed, but what its call may run is run
+                            held.setdefault(u.caller, []).append((name, text))
+                        if u.caller in distance or u.caller in targets or u.caller in found and any(c[2] is u for c in found[u.caller]):
+                            continue
+                        new = u.caller not in found
+                        found.setdefault(u.caller, []).append((min(h for _, h in candidates), u.line, u, candidates, text))
+                        if new and not is_test(u.caller):  # a test is called by nothing: its name is no name to look for
+                            symbol = graph.symbols[u.caller]
+                            by_name.setdefault(symbol.name, []).append((u.caller, min(h for _, h in candidates) + 1))
+                            added.append(symbol.name)
+                if first is None:
+                    first = ({k: list(v) for k, v in by_name.items()}, {k: list(v) for k, v in found.items()}, {k: list(v) for k, v in held.items()})
+                fresh = sorted(set(added))
+                if not fresh:
+                    break
+            return first, (by_name, found, held)
+
+        def walk(found: dict) -> dict[str, tuple[int, str]]:
+            """The tests that reach a possibly reaching function by edges: walk the callers, WALK_DEPTH calls at most, the nearest first. A function is
+            visited again by a route with fewer calls behind it though a longer total: the route with the smaller total may have used its calls up
+            before the test that the other one can still reach. function -> (hops from the symbol, the possibly reaching function it reaches)."""
+            helpers = [(min(calls, key=lambda c: (c[0], c[1]))[0] + 1, caller) for caller, calls in sorted(found.items()) if not is_test(caller)]
+            shown: dict[str, tuple[int, str]] = {}
+            fewest: dict[str, int] = {}  # function -> the fewest calls any route to it has used
+            todo: list[tuple[int, int, str, str]] = [(h, 0, c, c) for h, c in helpers]
+            heapq.heapify(todo)
+            while todo:
+                total, steps, sid, helper = heapq.heappop(todo)
+                if sid in distance or sid in targets or steps >= fewest.get(sid, WALK_DEPTH + 1):
+                    continue
+                fewest[sid] = steps
+                shown.setdefault(sid, (total, helper))
+                if steps < WALK_DEPTH:
+                    for edge in graph.callers_index.get(sid, ()):
+                        if edge.caller in graph.symbols:
+                            heapq.heappush(todo, (total + 1, steps + 1, edge.caller, helper))
+            return shown
+
+        one_round, fixed_point = search(MAX_ROUNDS)  # one search: its first round is what the entries use, its end what is counted
+        by_name, found, held = fixed_point if REPEAT else one_round
         entries: dict[str, dict] = {}
 
         def why_of(u) -> str:
@@ -1063,7 +1102,6 @@ class RustTestCollection:
             where, how = self.in_binary(sid)
             return IN_BINARY.format(where=where, how=how) + "."
 
-        helpers: list[tuple[int, str]] = []  # (hops, function) of the possibly reaching functions a test may reach by edges
         named_callers: dict[str, bool] = {}  # caller -> whether it is named itself: a test, or code only a test binary holds
         for caller, calls in sorted(found.items()):
             hops, _, u, candidates, _ = min(calls, key=lambda c: (c[0], c[1]))
@@ -1075,25 +1113,7 @@ class RustTestCollection:
                     "symbol": caller, "line": u.line, "distance": hops + 1, "file": u.file,
                     "reason": UNRESOLVED_CALL.format(call=u.text, file=u.file, line=u.line, why=why_of(u), what=what_of(candidates), tail=tail_of(caller) + more),
                 }
-            if not own:
-                helpers.append((hops + 1, caller))
-        # The tests that reach a possibly reaching function by edges: walk the callers, WALK_DEPTH calls at most, the nearest first. A function is
-        # visited again by a route with fewer calls behind it though a longer total: the route with the smaller total may have used its calls up
-        # before the test that the other one can still reach.
-        shown: dict[str, tuple[int, str]] = {}  # function -> (hops from the symbol, the possibly reaching function it reaches), by the nearest route
-        fewest: dict[str, int] = {}  # function -> the fewest calls any route to it has used
-        todo: list[tuple[int, int, str, str]] = [(h, 0, c, c) for h, c in helpers]
-        heapq.heapify(todo)
-        while todo:
-            total, steps, sid, helper = heapq.heappop(todo)
-            if sid in distance or sid in targets or steps >= fewest.get(sid, WALK_DEPTH + 1):
-                continue
-            fewest[sid] = steps
-            shown.setdefault(sid, (total, helper))
-            if steps < WALK_DEPTH:
-                for edge in graph.callers_index.get(sid, ()):
-                    if edge.caller in graph.symbols:
-                        heapq.heappush(todo, (total + 1, steps + 1, edge.caller, helper))
+        shown = walk(found)
         for sid, (total, helper) in sorted(shown.items(), key=lambda kv: (kv[1][0], kv[0])):
             if sid == helper or not is_test(sid) or sid in entries:
                 continue
@@ -1105,17 +1125,43 @@ class RustTestCollection:
                     what=what_of(candidates), tail=tail_of(sid),
                 ),
             }
+        # The repeating search, run to a fixed point: a test it reaches that is neither listed nor named above reaches the symbol, if it does, through two or
+        # more calls ripple could not resolve. It names the whole suite on rs-ripgrep, so those tests are counted, not named.
+        later: dict[str, tuple[int, object]] = {}  # test -> (hops, the call it is reached through)
+        if not REPEAT:
+            found_all = fixed_point[1]
+            for caller, calls in found_all.items():
+                if is_test(caller) and caller not in entries:
+                    hops, _, u, _, _ = min(calls, key=lambda c: (c[0], c[1]))
+                    later[caller] = (hops + 1, u)
+            for sid, (total, helper) in walk(found_all).items():
+                if sid != helper and is_test(sid) and sid not in entries and sid not in later:
+                    later[sid] = (total, min(found_all[helper], key=lambda c: (c[0], c[1]))[2])
+        if later:
+            first_test = min(later, key=lambda s: (later[s][0], s))
+            first_call = later[first_test][1]
+            first_at = f"{first_call.file}:{first_call.line}"
+            without_id_later = sum(1 for sid in later if sid not in graph.test_ids)
         if len(entries) > CAP:
             first = min(entries.values(), key=lambda e: (e["distance"], e["symbol"]))
             names = sorted({_CALLED_RUST.split(c[4])[-1] for calls in found.values() for c in calls})
             written = ", ".join(f"`{n}`" for n in names[:3]) + (f" and {len(names) - 3} more names" if len(names) > 3 else "")
-            without_id = sum(1 for sid in entries if sid not in graph.test_ids)
+            without_id = sum(1 for sid in entries if sid not in graph.test_ids) + (without_id_later if later else 0)
+            total_count = len(entries) + len(later)
+            reason = TOO_MANY.format(count=total_count, names=written, first=f"{first['file']}:{first['line']}")
+            if later:
+                reason += TOO_MANY_LATER.format(count=len(later), test=first_test, call=first_call.text, at=first_at)
             entries = {
                 "": {
-                    "symbol": f"({len(entries)} tests and functions of test binaries)", "line": first["line"],
+                    "symbol": f"({total_count} tests and functions of test binaries)", "line": first["line"],
                     "distance": first["distance"], "file": first["file"],
-                    "reason": TOO_MANY.format(count=len(entries), names=written, first=f"{first['file']}:{first['line']}") + (NO_ID_OF_THEM.format(count=without_id) if without_id else ""),
+                    "reason": reason + (NO_ID_OF_THEM.format(count=without_id) if without_id else ""),
                 }
+            }
+        elif later:
+            entries["more"] = {
+                "symbol": f"({len(later)} more test{'' if len(later) == 1 else 's'})", "line": first_call.line, "distance": later[first_test][0], "file": first_call.file,
+                "reason": MORE_TESTS.format(count=len(later), tests="test" if len(later) == 1 else "tests", test=first_test, call=first_call.text, at=first_at) + (NO_ID_OF_THEM.format(count=without_id_later) if without_id_later else ""),
             }
         covered = set(listed) | {sid for caller in named_callers for _, _, _, cands, _ in found[caller] for sid, _ in cands}
         stack = list(covered)

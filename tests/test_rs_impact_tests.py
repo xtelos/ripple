@@ -1643,7 +1643,7 @@ def helpers(tmp_path_factory):
 def test_a_test_that_reaches_a_function_with_an_unresolved_call_that_may_be_the_symbol_is_named_with_the_helper_and_the_call(helpers):
     _, graph = helpers
     result = queries.impact(graph, "hl/src/lib:f_hl", limit=1000)
-    by_test = {graph.symbols[e["symbol"]].name: e for e in result["tests_not_listed"]}
+    by_test = {graph.symbols[e["symbol"]].name: e for e in result["tests_not_listed"] if e["symbol"] in graph.symbols}  # the counted entry has no symbol
     assert {"one_deep", "two_deep", "across_t"} <= set(by_test)
     assert "unrelated" not in by_test and "unrelated_three" not in by_test
     one, two, across = by_test["one_deep"], by_test["two_deep"], by_test["across_t"]
@@ -1660,11 +1660,14 @@ def test_the_walk_is_one_round_and_the_name_of_a_possibly_reaching_function_join
     from ripple import rs_tests
 
     _, graph = helpers
-    one_round = {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "hl/src/lib:f_hl", limit=1000)["tests_not_listed"]}
-    assert "by_name_of_helper" not in one_round and {"one_deep", "two_deep"} <= one_round
+    answer = queries.impact(graph, "hl/src/lib:f_hl", limit=1000)["tests_not_listed"]
+    one_round = {graph.symbols[e["symbol"]].name for e in answer if e["symbol"] in graph.symbols}
+    assert "by_name_of_helper" not in one_round and {"one_deep", "two_deep"} <= one_round  # not named, but counted in one entry (round 5)
+    [counted] = [e for e in answer if e["symbol"] not in graph.symbols]
+    assert "1 more test may reach the symbol through two or more calls" in counted["reason"] and "by_name_of_helper" in counted["reason"]
     monkeypatch.setattr(rs_tests, "REPEAT", True)
     repeated = {graph.symbols[e["symbol"]].name for e in queries.impact(graph, "hl/src/lib:f_hl", limit=1000)["tests_not_listed"]}
-    assert "by_name_of_helper" in repeated
+    assert "by_name_of_helper" in repeated  # repeating names it, and then there is nothing left to count
 
 
 @needs_rust_parser
@@ -1707,10 +1710,13 @@ def test_with_the_symbol_broken_the_tests_that_reach_it_through_a_helper_are_in_
     _, failed, _ = cargo_failures(repo, package, broken=True)
     assert {name.split("::")[-1] for name in failed} >= ({"one_deep", "two_deep", "by_name_of_helper"} if package == "hl" else {"across_t"})
     result = queries.impact(graph, "hl/src/lib:f_hl", limit=1000)
-    names = {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"]} | {graph.symbols[t["symbol"]].name for t in result["tests"]}
-    # KNOWN-WRONG: `by_name_of_helper` reaches the symbol through `outer_hl`, whose own call is of the name `via_hl`, a possibly reaching function:
-    # one round does not join that name (repeating names the whole suite on rs-ripgrep). It is the only failing test left out.
-    assert [n for n in failed if n.split("::")[-1] not in names] == (["tests::by_name_of_helper"] if package == "hl" else [])
+    names = {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"] if e["symbol"] in graph.symbols} | {graph.symbols[t["symbol"]].name for t in result["tests"]}
+    # `by_name_of_helper` reaches the symbol through `outer_hl`, whose own call is of the name `via_hl`, a possibly reaching function: one round does
+    # not name it (repeating names the whole suite on rs-ripgrep), so the one counted entry holds it. It is the only failing test not named.
+    unnamed = [n for n in failed if n.split("::")[-1] not in names]
+    assert unnamed == (["tests::by_name_of_helper"] if package == "hl" else [])
+    counted = [e["reason"] for e in result["tests_not_listed"] if e["symbol"] not in graph.symbols]
+    assert (len(counted) == 1 and "by_name_of_helper" in counted[0]) if package == "hl" else True
 
 
 @needs_rust_parser
@@ -2003,7 +2009,7 @@ def test_a_function_a_listed_test_may_call_through_a_call_ripple_could_not_resol
 
 LIMIT_KEYS = (
     "doc tests", "macro_rules!", "include!", "used as a value", "imported from another file", "implicit calls", "starts the crate's binary",
-    "one-round", "renamed imports",
+    "past one round", "renamed imports",
 )
 
 
@@ -2116,3 +2122,113 @@ def test_every_command_impact_prints_for_the_shapes_of_the_second_review_passes_
         monkeypatch.setenv("BRK", "1")
         broken = run_check(repo, tests=[command] if command else [], profile=RUST, timeout=300)
         assert broken["passed"] is False, (command, who)  # the command does run what reaches the symbol
+
+
+# ---- round 5: what the first round does not name is counted --------------------------------------------------------
+#
+# A test that reaches the symbol through two or more calls ripple could not resolve (`a.go()` calling `self.svc.process()`; a default method of a
+# trait calling `self.base()`) was in no list. The repeating search finds it and names the whole suite on rs-ripgrep, so it is counted in one entry.
+
+TWO_CALLS = {
+    "Cargo.toml": manifest("tc"),
+    "src/lib.rs": f"""\
+        {FLEX}
+        pub struct Svc {{ pub n: i32 }}
+        impl Svc {{
+            pub fn make() -> Svc {{ Svc {{ n: 0 }} }}
+            fn step(&self) -> i32 {{ f() }}
+            pub fn process(&self) -> i32 {{ self.step() }}
+        }}
+        pub struct App {{ pub svc: Svc }}
+        impl App {{ pub fn go(&self) -> i32 {{ self.svc.process() }} }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn t_two() {{ let s = Svc::make(); assert_eq!(s.process(), 1) }}
+            #[test] fn t_field() {{ let a = App {{ svc: Svc::make() }}; assert_eq!(a.go(), 1) }}
+            #[test] #[ignore] fn t_field_ignored() {{ let a = App {{ svc: Svc::make() }}; assert_eq!(a.go(), 1) }}
+        }}
+        """,
+}
+DEFAULT_METHOD = {
+    "Cargo.toml": manifest("dm"),
+    "src/lib.rs": f"""\
+        {FLEX}
+        pub fn total() -> i32 {{ f() }}
+        pub struct W {{ pub n: i32 }}
+        pub trait Run {{ fn base(&self) -> i32; fn run(&self) -> i32 {{ self.base() }} }}
+        impl Run for W {{ fn base(&self) -> i32 {{ total() }} }}
+        #[cfg(test)] mod tests {{
+            use super::*;
+            #[test] fn t_trait() {{ let w = W {{ n: 0 }}; assert_eq!(w.run(), 1) }}
+            #[test] fn t_dyn() {{ let b: Box<dyn Run> = Box::new(W {{ n: 0 }}); assert_eq!(b.run(), 1) }}
+            #[test] fn t_plain() {{ assert_eq!(total(), 1) }}
+        }}
+        """,
+    "tests/it.rs": "use dm::{Run, W};\n#[test] fn it_generic() { fn go<T: Run>(t: T) -> i32 { t.run() } assert_eq!(go(W { n: 0 }), 1) }\n",
+}
+
+
+def counted(result: dict) -> list[dict]:
+    return [e for e in result.get("tests_not_listed", []) if "more test" in e["symbol"] or "tests and functions" in e["symbol"]]
+
+
+@needs_rust_parser
+def test_a_test_that_reaches_the_symbol_through_a_field_and_two_unresolved_calls_is_counted_in_one_entry(make_repo):
+    result = queries.impact(build_graph(make_repo(TWO_CALLS), RUST), "f", limit=1000)
+    [entry] = counted(result)
+    assert entry["symbol"] == "(2 more tests)"
+    assert "2 more tests may reach the symbol through two or more calls ripple could not resolve (the first is src/lib:tests::t_field, through the call `a.go` at src/lib.rs:" in entry["reason"]
+    assert "run every test (`check` with no arguments)" in entry["reason"]
+    assert "1 of them have no id, and a bare `check` does not run some of those" in entry["reason"]  # t_field_ignored is `#[ignore]`d
+    assert "tests::t_two" in named(result)  # what the first round names stays an entry of its own
+
+
+@needs_rust_parser
+def test_tests_that_reach_the_symbol_through_a_default_method_a_dyn_and_a_generic_are_counted_in_one_entry(make_repo):
+    result = queries.impact(build_graph(make_repo(DEFAULT_METHOD), RUST), "f", limit=1000)
+    [entry] = counted(result)
+    assert entry["symbol"] == "(3 more tests)" and "have no id" not in entry["reason"]
+    assert "3 more tests may reach the symbol" in entry["reason"]
+
+
+@needs_rust_parser
+def test_where_the_repeating_search_finds_nothing_more_the_answer_has_no_counted_entry(make_repo):
+    quiet = {**TWO_CALLS, "src/lib.rs": TWO_CALLS["src/lib.rs"].replace("pub fn go(&self) -> i32 { self.svc.process() }", "pub fn go(&self) -> i32 { 1 }")}
+    result = queries.impact(build_graph(make_repo(quiet), RUST), "f", limit=1000)
+    assert counted(result) == [] and "tests::t_two" in named(result)
+    assert counted(queries.impact(build_graph(make_repo(RULE_LET), RUST), "f", limit=1000)) == []
+    assert counted(queries.impact(build_graph(make_repo(WALK), RUST), "f", limit=1000)) == []
+
+
+@needs_rust_parser
+def test_the_counted_entry_is_folded_into_the_line_of_forty_where_that_is_there(make_repo):
+    from ripple import rs_tests
+
+    plain = "".join(f"    #[test] fn u{i}() {{ m!(f()); }}\n" for i in range(rs_tests.CAP + 1))
+    macro = "    macro_rules! m { ($e:expr) => { $e } }\n"
+    body = TWO_CALLS["src/lib.rs"].split("#[cfg(test)]")[0]
+    later = "    #[test] fn t_field() { let a = App { svc: Svc::make() }; assert_eq!(a.go(), 1) }\n    #[test] #[ignore] fn t_field_ignored() { let a = App { svc: Svc::make() }; assert_eq!(a.go(), 1) }\n"
+    repo = make_repo({"Cargo.toml": manifest("x"), "src/lib.rs": f"{body}#[cfg(test)] mod tests {{\n    use super::*;\n{macro}{plain}{later}}}\n"})
+    result = queries.impact(build_graph(repo, RUST), "f", limit=1000)
+    [entry] = result["tests_not_listed"]  # one line, not two
+    assert f"({rs_tests.CAP + 3} tests and functions of test binaries)" == entry["symbol"]
+    assert "2 of them reach it only through two or more calls ripple could not resolve (the first is src/lib:tests::t_field" in entry["reason"]
+    assert "1 of them have no id" in entry["reason"]
+
+
+@needs_rust_parser
+@needs_cargo
+@pytest.mark.parametrize(("files", "package"), [(TWO_CALLS, "tc"), (DEFAULT_METHOD, "dm")])
+def test_with_the_symbol_broken_every_test_cargo_fails_is_named_or_counted_and_the_counted_command_passes_on_intact_code(cargo_env, make_repo, monkeypatch, files, package):
+    repo = make_repo(files)
+    graph = build_graph(repo, RUST)
+    result = queries.impact(graph, "f", limit=1000)
+    names = {graph.symbols[t["symbol"]].name for t in result["tests"]} | {graph.symbols[e["symbol"]].name for e in result["tests_not_listed"] if e["symbol"] in graph.symbols}
+    [entry] = counted(result)
+    monkeypatch.setenv("BRK", "1")
+    _, failed, _ = cargo_failures(repo, package, broken=True)
+    assert failed
+    unnamed = [n for n in failed if n.split("::")[-1] not in names]
+    assert 0 < len(unnamed) <= int(entry["symbol"].strip("(").split()[0])  # every failing test not named is one of the tests the entry counts
+    monkeypatch.delenv("BRK")
+    assert run_check(repo, tests=[], profile=RUST, timeout=300)["passed"] is True

@@ -1258,9 +1258,13 @@ Where no edge proves that a test reaches the symbol, `tests_not_listed` also nam
 - a test (one with an id, or withheld) that reaches, by edges and up to 5 calls of the repo, a function with such a call, whatever the
   function is (`fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`; the helper may be in another crate): the entry
   names the helper, the call site and how many calls lead to it. A function is visited again by a route with fewer calls behind it though a
-  longer total, so a route that used its 5 calls up does not hide a test that is 3 calls from another helper. The search is one round: the
-  name of a function with such a call does not join the names looked for, so a test that reaches the symbol only through a function whose call
-  is of that name is not named (joining them names the whole suite: on rs-ripgrep 36 of 50 symbols, a median of 519 tests).
+  longer total, so a route that used its 5 calls up does not hide a test that is 3 calls from another helper. The entries are one round: the
+  name of a function with such a call does not join the names looked for. The search is also run to a fixed point (the name of each such
+  function joins, until none is new), and the tests it reaches that are neither listed nor named by the round are counted in ONE more entry:
+  "N more tests may reach the symbol through two or more calls ripple could not resolve (the first is T, through the call C at F:L): run every
+  test", with how many have no id and that a bare `check` does not run some of those; folded into the counted line of 40 when that is there. Where
+  the repeating search adds nothing there is no such entry. It is counted and not named because it names the whole suite (on rs-ripgrep 36 of 50
+  symbols, a median of 519 tests).
 - a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
   name that ripple could not resolve (a listed test's call `x.m()` counts: it may be `Fx::m`) (a suite driven through `dyn` or a generic,
   a table of function pointers, a macro of the file, an `.init_array` static, the program of a `harness = false` target): the entry says
@@ -1290,17 +1294,19 @@ in no list, and cargo fails it when the symbol is broken:
   `.sum()` (`Iterator::next`), a derived `Default`, the initializer of a `LazyLock`, a `thread_local!` or another lazy static. There is no call
   site, so no edge; a static in a file of a test binary has its file named when its function is reached and nothing calls it, one in a library does not.
 - a test that starts the crate's binary (`env!("CARGO_BIN_EXE_x")`): the binary's `main` is reached and no test calls it.
-- the one-round search: the third bullet above.
+- the search past one round: a test that reaches the symbol only through two or more calls ripple could not resolve (`a.go()` calling
+  `self.svc.process()`, a default method of a trait calling `self.base()`) is counted in one entry, not named (the second bullet above).
 - renamed imports: a call ripple could not resolve, written under a name that `use .. as ..` gave (`use super::w1 as zed;` and `zed()` in a test
   under an attribute macro, which leaves every call of the test unresolved), is looked up by `zed`, not by `w1`: the graph keeps no `use`. A call
   ripple resolved is not affected (`pub use w1b as w1bb;` and `w1bb()` is an edge). A test attribute imported under another name
   (`use std::prelude::v1::test as unit;`, `#[unit]`) is no test to ripple.
 - everything here is within the depth asked (`depth`, 5 by default).
 
-Measured on 35 crates of the two reviews (`f` broken by an environment variable, `cargo test --workspace`): cargo fails 171 tests and programs. 46 are listed under ids, 82 are named by an entry of their own, 16 through the entry that names their
-file, 1 through an entry that says to run every test, and 26 are in no list: 11 by implicit calls, 6 by a `macro_rules!`, 3 by a renamed import,
-2 by an `include!`d file, 2 by an imported `main`, 1 by a function used as a value and 1 by a test that starts the crate's binary. Every
-command the entries print was run on intact code (21 of 21 pass, and each fails when `f` is broken), and every id still runs exactly one passing
+Measured on 37 crates of the reviews (`f` broken by an environment variable, `cargo test --workspace`): cargo fails 196 tests and programs. 58 are
+listed under ids, 91 are named by an entry of their own, 18 through the entry that names their file, 1 through an entry that says to run every test,
+3 through the counted entry "N more tests", and 25 are in no list: 11 by implicit calls, 5 by a `macro_rules!`, 3 by a renamed import, 2 by an
+`include!`d file, 2 by an imported `main`, 1 by a function used as a value and 1 by a test that starts the crate's binary. Every command the entries
+print was run on intact code (26 of 26 pass, and each fails when `f` is broken), and every id still runs exactly one passing
 test (37 of the matrix, 17 of the `layout` crate).
 
 On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
@@ -1309,8 +1315,9 @@ percentile of 3 to 114 and a maximum of 14 to 135 (rs-ripgrep 114 and 135, rs-se
 rs-mini-redis 3 and 14); 18 of the 250 symbols gave more than 40 (rs-ripgrep 13, rs-bat 3, rs-serde 2), which are printed as one line that
 says to run every test; no reached function came out of the second rule on any of them. A name some `let` or parameter binds is looked up now:
 it adds 9 entries to 2 of the 50 symbols of rs-bat and none on the other four corpora (the five corpora hold 32, 8, 0, 338 and 635 such
-calls). One `impact` query takes about 40 ms of CPU on rs-ripgrep (51 on the branch before this
-change) and about 1 ms on 150 crates with 6000 tests.
+calls). The counted entry "N more tests" appears in 25 of the 50 answers of rs-bat (median N 19, folded into the
+line of 40 in 3), 5 of rs-fd (107), 20 of rs-mini-redis (14), 37 of rs-ripgrep (502, folded in 13) and 13 of rs-serde (55). One `impact` query takes
+about 60 ms of CPU on rs-ripgrep (44 before the repeating search) and about 1 ms on 150 crates with 6000 tests.
 
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format
