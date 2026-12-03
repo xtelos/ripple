@@ -107,6 +107,7 @@ ABSTRACT = "the receiver is an abstract member, which runs nothing and hides wha
 STATIC_AND_INSTANCE = "the receiver is a name that a static and an instance member of the class both declare"
 TYPE_DECLARED = "the receiver is named like an interface, type, enum or namespace declared here, which ripple does not follow"
 BLOCK_FUNCTION = "the receiver is named like a function declared in a block, which in code that is not strict is a variable of the function around it too"
+TYPE_ONLY_IMPORT = "the receiver is named like a name imported with `import type`, which is erased and holds no value at run time"
 IMPORT_ALIAS = "the receiver is named like an import alias (`import a = N.M`) declared here, which ripple does not follow"
 REDECLARED = (
     "the receiver is a name that a class and another declaration both declare in the same block, function or file, which the language "
@@ -702,15 +703,17 @@ class FileBuilder:
         self.call_nodes: dict[int, RawCall] = {}  # tree-sitter id of a call expression -> the call recorded for it
         self.jsx_nodes: dict[int, JsxElement] = {}  # tree-sitter id of a component element -> its fact
         self.props: dict[str, tuple[dict, str | None]] = {}  # scope id -> ({local name: prop key}, name of the props object)
+        self.type_only: set[str] = set()
         self.top_names = self._top_names(root)  # the module names the file declares at its top level (see _module_name_of)
         self.process_imports = self._process_imports(root)  # local name -> how Node's `process` is imported under it (see _canonical)
+        self.type_only = self._type_only_imports(root)  # the names imported as types only (see `_name`, which keeps a value from reading one)
         for node in named(root):
             self.visit(node)
         for name in self._redeclared(named(root)):  # the file's own names have no frame: see _pop for a block's and a function's
             self.module.names[name] = Binding("var", evidence=[unknown_ref(REDECLARED)])
         self._bind_top_values(named(root))
         for exported, local in self.exports:
-            if local in self.module.names:
+            if local in self.module.names and local not in self.type_only:  # `export { T }` of a type-only import exports no value
                 self.module.exports[exported] = self.module.names[local]
 
     @property
@@ -773,7 +776,7 @@ class FileBuilder:
         for frame in reversed(self.frames):
             if name in frame and name not in frame.erased:
                 return frame[name]
-        return name
+        return f"{name}#0" if name in self.type_only else name  # `import type { f }`: a value `f` is no such name (see `_type_only_imports`)
 
     def _type_name(self, name: str) -> str:
         """The key a name written in the position of a type is looked up under: an interface or a type alias of that name hides a class."""
@@ -922,9 +925,12 @@ class FileBuilder:
         # `globalThis` and `global` are no parameters of the file: a top-level `var` of the name is an ordinary variable that hides the global
         # object (the `var` of a module name is not left out because of the parameter Node runs the file with, which these two are not)
         found |= set(self._var_names(root, namespaces=False)) & set(GLOBAL_OBJECTS)
-        # `import globalThis = N.M` is `var globalThis = N.M` (tsc), the same variable that hides the global object
+        # `import globalThis = N.M` is `var globalThis = N.M` (tsc), the same variable that hides the global object. `import process = N.M` and
+        # `import module = N.M` are `var process = N.M` and `var module = N.M` as well: the name is the file's own variable from the start (it is
+        # `undefined` for `process` and the module's own object for `module` until the statement runs, N.M after), never what a call through the
+        # module's objects reaches, so the call is read as one through a name declared here (IMPORT_ALIAS), not through the module's own objects
         for node, ambient in map(declaration_of, named(root)):
-            if not ambient and node.type == "import_alias" and declared_name(node) in GLOBAL_OBJECTS:
+            if not ambient and node.type == "import_alias" and declared_name(node) in TRACKED:
                 found.add(declared_name(node))
         return found & {*MODULE_ROOTS, *GLOBAL_OBJECTS}
 
@@ -1255,21 +1261,77 @@ class FileBuilder:
         clause = next((c for c in node.named_children if c.type == "import_clause"), None)
         if source is None or clause is None:
             return  # `import "./side-effect"` binds nothing
+        if not self._import_binds(node):
+            return
         target, spec = self._target(source)
+        types = {local for local, is_type in self._imported_names(node) if is_type}
+        skip = types if self.js else set()  # JavaScript has no types: `import type` and `{ type T }` are a Flow or TypeScript form that binds no value
         for part in named(clause):
             if part.type == "identifier":  # import def from "m"
-                self._imported(text(part), target, "default", spec)
+                if text(part) not in skip:
+                    self._imported(text(part), target, "default", spec)
             elif part.type == "namespace_import":  # import * as ns from "m"
                 ns = next((c for c in named(part) if c.type == "identifier"), None)
-                if ns is not None:
+                if ns is not None and text(ns) not in skip:
                     self._imported(text(ns), target, None, spec)
             elif part.type == "named_imports":  # import { a, b as c, type D } from "m"
                 for item in named(part):
                     if item.type != "import_specifier":
                         continue
                     name, alias = field_of(item, "name"), field_of(item, "alias")
-                    if name is not None:
+                    if name is not None and text(alias or name) not in skip:
                         self._imported(text(alias or name), target, text(name), spec)
+        for local in types:
+            if local in self.type_only:  # a call or `new` of the name looks it up under this key (see `_name`): it holds no value
+                self.module.bind(f"{local}#0", Binding("var", evidence=[unknown_ref(TYPE_ONLY_IMPORT)]))
+
+    @staticmethod
+    def _imported_names(node) -> list[tuple[str, bool]]:
+        """(the local name, whether it is imported as a type only) for each name an `import` statement binds: all of them after `import type`,
+        and the ones marked `type` in `import { type T, v }`."""
+        clause = next((c for c in node.named_children if c.type == "import_clause"), None)
+        whole = any(c.type == "type" for c in node.children)
+        found: list[tuple[str, bool]] = []
+        for part in named(clause) if clause is not None else ():
+            if part.type == "identifier":
+                found.append((text(part), whole))
+            elif part.type == "namespace_import":
+                found += [(text(c), whole) for c in named(part) if c.type == "identifier"]
+            elif part.type == "named_imports":
+                for item in named(part):
+                    local = field_of(item, "alias") or field_of(item, "name")
+                    if item.type == "import_specifier" and local is not None:
+                        found.append((text(local), whole or any(c.type == "type" for c in item.children)))
+        return found
+
+    def _type_only_imports(self, root) -> set[str]:
+        """The names the file imports as types only at its top level and declares no value of anywhere else in it (a `function`, `class`, `let`,
+        `const`, `var` or another import of the name is a conflict TypeScript reports, and the answer is then left as it was). A call, `new`, tag
+        or base class written with such a name reads no value: `import type { f } from './f'; f()` is a ReferenceError in Node, in esbuild's
+        output and in tsc's (tsc says TS1361). A name in the position of a type (`let a: T`) still finds the class, as it did."""
+        if self.js:
+            return set()
+        types: set[str] = set()
+        values: set[str] = set()
+        for node in named(root):
+            if node.type == "import_statement" and self._require_clause(node) is None:
+                for local, is_type in self._imported_names(node):
+                    (types if is_type else values).add(local)
+        declared = set(self._declared_names(named(root), types=False)) | set(self._var_names(root, namespaces=False))
+        return types - values - declared
+
+    def _import_binds(self, node) -> bool:
+        """Whether an ESM `import` binds its names to a value that runs. The runs behind each rule are in tests/test_js_rejected_imports.py.
+          - Anywhere but the top level of the file (a function or method body, a block, an `if`, a class static block, a namespace): every
+            tool refuses it, in a `.js`, `.mjs`, `.cjs`, `.ts`, `.mts` and `.cts` file alike (Node, esbuild, rollup and tsc all stop on it).
+          - In a JavaScript file `import type` and `import { type T }` are a SyntaxError to Node, esbuild and rollup, and tsc (TS8006) elides the
+            names: they bind no value (see `visit_import_statement`), and the names beside a `type` one in `{ type T, v }` are bound as before.
+          - At the top level of a `.cjs` file: Node's CommonJS loader rejects `import`. esbuild, rollup and tsc accept it, so this is a choice of
+            unresolved over an edge that only a build step makes true, not a proof (none of the js corpora holds such a file). A `.js` file
+            under `"type": "commonjs"` is the same case for Node and keeps its edge: bundlers and tsc compile it, as they do the ordinary
+            React app that has `import` and no `type`."""
+        parent = node.parent
+        return parent is not None and parent.type == "program" and not self.file.endswith(".cjs")
 
     def visit_export_statement(self, node) -> None:
         source = field_of(node, "source")
@@ -1650,6 +1712,15 @@ class FileBuilder:
                 continue
             self._member(member, scope, pending)
             pending = []
+        facts = getattr(scope, "instance_facts", None)
+        if facts is not None and facts.proto:  # the names the body writes on its own prototype that it also declares (the write may come before the method)
+            facts.proto_declared |= {
+                key
+                for m in members
+                if m.type == "method_definition" and "static" not in {c.type for c in m.children}
+                for key in [self._member_key(m)]
+                if key in facts.proto and key != "constructor"
+            }
         self.stack.pop()
 
     def _member(self, member, cls: Scope, decorators: list) -> None:
@@ -1713,13 +1784,16 @@ class FileBuilder:
             if (not assigned, how) not in entries:
                 entries.append((not assigned, how))
 
-    def _proto_write(self, cls: Scope, name: str, where: str = "") -> None:
+    def _proto_write(self, cls: Scope, name: str, where: str = "", at: str = "") -> None:
         """The class body writes `name` on its own prototype (`C.prototype.m = f`, `this.prototype.m = f` in a static member): the
         method of that name is not the one declared, for this class and every class below it that does not declare its own. A class
         above it that declares `name` is not what a receiver that may be this class runs either, which a binding cannot say (it
         is read from this class down), so the write is also kept as an InstanceFacts of the class (see Resolver.replaced_below)."""
         cls.bind(name, Binding("var", evidence=[unknown_ref(PROTOTYPE_WRITE)]))
-        self._facts(cls).proto.setdefault(name, where)
+        facts = self._facts(cls)
+        facts.proto.setdefault(name, where)
+        if at:
+            facts.proto_at.setdefault(name, at)
 
     def _replaced_members(self, members: list) -> set:
         """The tree-sitter ids of the methods and accessors of a class body that a later member of the same name (and the same
@@ -2042,7 +2116,7 @@ class FileBuilder:
             if key == "__proto__":
                 swapped()
             elif key is not None and not key.startswith("#"):
-                self._proto_write(cls, key, where)
+                self._proto_write(cls, key, where, f"{self.file}:{line_of(node)}")
 
         def written(target, here: bool) -> None:
             target = unwrap(target)

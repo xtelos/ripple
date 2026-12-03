@@ -84,6 +84,8 @@ class InstanceFacts:
     returns: str = ""
     swapped: str = ""
     proto: dict = field(default_factory=dict)
+    proto_at: dict = field(default_factory=dict)  # the same names, to the file:line of the first such write
+    proto_declared: set = field(default_factory=set)  # the names among them that the class also declares as an instance method
 
 
 # Node's own `process` as the TypeScript and JavaScript front end names an import of it (`PACKAGE + specifier`, see ts_indexer.PACKAGE and
@@ -1428,11 +1430,32 @@ class Resolver:
                 # Never exact: a subclass of the holder, or code outside it, may assign another class.
                 return self.value_of_type(cls)
             if self.assigns(target.value, attr):
-                return unknown(f"'{attr}' is not a method or typed attribute of {target.value}")
+                return unknown(self.prototype_write_reason(target.value, attr) or f"'{attr}' is not a method or typed attribute of {target.value}")
             return self.missing_member(target.value, attr)
         if target.kind == "bound":
             return unknown("attribute of a method")
         return target  # unknown stays unknown, keeping the first reason
+
+    def prototype_write_reason(self, cls: str, attr: str) -> str | None:
+        """What is true of `attr` when the class that binds it (the first in cls's hierarchy that does) writes it on its own prototype in its
+        body (`C.prototype.m = f`, see InstanceFacts.proto): it is declared as a method or it is not, and either way the write is what an
+        instance finds, or may find. None when that class has no such write."""
+        for klass in self.mro(cls):
+            scope = self.scopes[klass]
+            if attr not in scope.names and attr not in scope.attr_types:
+                continue
+            facts = getattr(scope, "instance_facts", None)
+            if facts is None or attr not in facts.proto:
+                return None
+            where, at = facts.proto[attr], facts.proto_at.get(attr)
+            written = f"{where} at {at}" if where and at else where or (f"at {at}" if at else "in its body")
+            if attr in facts.proto_declared:
+                return (
+                    f"'{attr}' is declared as a method of {klass}, and the class body also writes it on the class's own prototype ({written}), which "
+                    f"replaces the declared method when it runs, so the declared body is not known to be what runs"
+                )
+            return f"'{attr}' is not declared as a method of {klass}: its body writes it on the class's own prototype ({written}), which ripple does not follow"
+        return None
 
     def assigns(self, cls: str, attr: str) -> bool:
         """Whether a class in cls's hierarchy binds attr (in its body, or as self.attr)."""

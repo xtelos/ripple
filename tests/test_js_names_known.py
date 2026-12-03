@@ -331,10 +331,7 @@ def test_an_import_equals_require_where_the_language_rejects_it_binds_nothing(tm
     assert not edges and graph.external_calls == 0 and reasons, (edges, graph.external_reasons, reasons)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="KNOWN-WRONG: an ESM `import` in a .cjs file or in a function body is a SyntaxError, and ripple still binds the name and draws the edge (the base does too)",
-)
+# (the whole family, with a run of each cell: tests/test_js_rejected_imports.py)
 @pytest.mark.parametrize(
     "files, profile",
     [
