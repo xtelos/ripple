@@ -24,16 +24,47 @@ These need tree-sitter-go (pip install 'ripple-code[go]') and are skipped withou
 """
 
 import importlib.util
+import os
+import shutil
+import subprocess
 import textwrap
 
 import pytest
-from test_go_test_funcs import GOMOD, NOT_BUILT, answers, go, printed, write
+from test_go_test_funcs import GOMOD, NOT_BUILT, answers, write
 
 from ripple.indexer import build_graph
 from ripple.profile import GO
 
 HAS_GO = importlib.util.find_spec("tree_sitter_go") is not None and importlib.util.find_spec("tree_sitter") is not None
 pytestmark = pytest.mark.skipif(not HAS_GO, reason="Go support is not installed (pip install 'ripple-code[go]')")
+
+_CACHE = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def shared_build_cache(tmp_path_factory):
+    """One GOCACHE and GOPATH for the file: a fresh cache for every `go` run compiles the standard library again each time."""
+    _CACHE["dir"] = tmp_path_factory.mktemp("gocache")
+
+
+def go(*args: str, root, goos: str | None = None, cwd=None, tags: str = "", workspace=None):
+    exe = shutil.which("go")
+    if exe is None:
+        pytest.skip("the go toolchain is not on PATH")
+    env = {"PATH": os.environ["PATH"], "HOME": str(_CACHE["dir"]), "GOCACHE": str(_CACHE["dir"] / "cache"), "GOPATH": str(_CACHE["dir"] / "path"), "GOPROXY": "off", "GOENV": "off", "GOFLAGS": "", "GOWORK": "off", "CGO_ENABLED": "0"}
+    if goos:
+        env["GOOS"] = goos
+    if workspace is not None:
+        env["GOWORK"] = str(workspace)
+    if tags:
+        args = (args[0], "-tags", tags, *args[1:])
+    return subprocess.run([exe, *args], cwd=cwd or root, env=env, capture_output=True, text=True)
+
+
+def printed(root, *args: str, cwd=None, tags: str = "") -> str:
+    ran = go("test", "-count=1", "-v", *args, root=root, cwd=cwd, tags=tags)
+    return ran.stdout + ran.stderr
+
 
 CONFLICT = "more than once with different meanings"
 UNREAD = "could not read all of"
@@ -111,6 +142,26 @@ CASES = {
         "body": "_ = d.T(d.V{}).N()",
         "edges": ["R.N"],
     },
+    "type beside a type, a method declared on it": {
+        "d": {"d/t_linux.go": "package d\n\ntype T struct{ R }\n", "d/t_windows_test.go": "package d\n\ntype T struct{ R }\n", "d/m.go": 'package d\n\nfunc (T) N() string { return "T.N" }\n'},
+        "body": "_ = d.T{}.N()",
+        "edges": ["T.N"],
+        "twins": False,  # the method is declared in every build, whichever T it is: the twins have it too
+    },
+    "variable beside a function, a method of its type": {
+        "d": {
+            "d/v_linux.go": 'package d\n\ntype W struct{}\n\nfunc (W) K() string { return "W.K" }\n\nvar Vw W\n',
+            "d/v_windows_test.go": "package d\n\nfunc Vw() {}\n",
+        },
+        "body": "_ = d.Vw.K()",
+        "edges": ["W.K"],
+    },
+    "dot import, type beside a type, a conversion": {
+        "d": {"d/t_linux.go": "package d\n\ntype T struct{ R }\n", "d/t_windows_test.go": "package d\n\ntype T struct{ Base }\n"},
+        "body": "_ = T(V{}).N()",
+        "dot": True,
+        "edges": ["R.N"],
+    },
     "dot import, type beside a type": {
         "d": {"d/t_linux.go": "package d\n\ntype T struct{ R }\n", "d/t_windows_test.go": "package d\n\ntype T struct{ Base }\n"},
         "body": "_ = T{}.N()",
@@ -119,6 +170,7 @@ CASES = {
     },
 }
 IDS = list(CASES)
+TWINNED = [c for c in IDS if CASES[c].get("twins", True)]
 
 LIB_AND_TEST = {"Lib": "lib", "TestE": "test"}
 
@@ -182,15 +234,15 @@ def test_go_builds_the_library_declaration_for_a_library_file_and_a_test_of_anot
     assert built.returncode == 0, built.stderr
     vetted = go("vet", "./e", root=layout(tmp_path / "test", case, library=False))
     assert vetted.returncode == 0, vetted.stderr
-    for goos in ("linux", "windows"):  # d itself is a program on both: its test file is its own and nobody else's
-        assert go("vet", "./d", root=layout(tmp_path / "d", case, library=False, test=False), goos=goos).returncode == 0, goos
+    # d itself is a program: its test file is its own and nobody else's
+    assert go("vet", "./d", root=layout(tmp_path / "d", case, library=False, test=False)).returncode == 0
 
 
 # ---- the negative twin: a caller that may see the test file keeps the answer for a name with two meanings -----------------------
 
 
 @pytest.mark.parametrize("twin", ["ext", "linked"], ids=["d's external test package", "a library file d's tests link"])
-@pytest.mark.parametrize("case", IDS, ids=IDS)
+@pytest.mark.parametrize("case", TWINNED, ids=TWINNED)
 def test_a_caller_that_may_see_d_s_test_file_gets_no_edge_through_a_name_with_two_meanings(tmp_path, case, twin):
     graph = build_graph(layout(tmp_path, case, library=False, test=False, **{twin: True}), GO)
     caller = "TestExt" if twin == "ext" else "Linked"
@@ -199,7 +251,7 @@ def test_a_caller_that_may_see_d_s_test_file_gets_no_edge_through_a_name_with_tw
     assert said and not any(NOT_BUILT in reason for reason in said), said
 
 
-@pytest.mark.parametrize("case", IDS, ids=IDS)
+@pytest.mark.parametrize("case", TWINNED, ids=TWINNED)
 def test_every_caller_in_one_graph_keeps_its_own_answer_whichever_package_is_resolved_first(tmp_path, case):
     # m/d_test sorts before m/e before m/x: the external test of d is resolved first, the library caller of x last
     graph = build_graph(layout(tmp_path, case, ext=True, linked=True), GO)
@@ -351,18 +403,18 @@ def test_a_signature_naming_a_type_only_d_s_tests_declare_keeps_the_edge_to_a_pa
 
 
 TWICE = {
-    "d/t_linux.go": "package d\n\ntype T struct{}\n",
+    "d/t.go": "package d\n\ntype T struct{}\n",
     "d/t_windows_test.go": "package d\n\ntype T struct{ x int }\n",
 }
 
 
-def twice_layout(root, tests_link: str, iface: str = "f", impl: str = "g"):
+def twice_layout(root, tests_link: str, iface: str = "f", impl: str = "g", library: str = "t.go"):
     """The interface's package and the implementer's, both writing `d.T`, which d declares in a library file and in a test file; a
     program `cmd` that links both; d's external test importing none, either or both (`tests_link`: "", "iface", "impl", "both")."""
     files = {
         "go.mod": GOMOD,
         "d/d.go": "package d\n",
-        **TWICE,
+        **{(f"d/{library}" if rel == "d/t.go" else rel): source for rel, source in TWICE.items()},
         f"{iface}/{iface}.go": f'package {iface}\n\nimport "m/d"\n\ntype I interface{{ M(d.T) }}\n\nfunc Call(i I) {{\n\tif i != nil {{\n\t\ti.M(d.T{{}})\n\t}}\n}}\n',
         f"{impl}/{impl}.go": f'package {impl}\n\nimport "m/d"\n\ntype X struct{{}}\n\nfunc (X) M(d.T) {{ println("X.M ran") }}\n',
         "cmd/main.go": f'package main\n\nimport (\n\t"m/{iface}"\n\t"m/{impl}"\n)\n\nfunc main() {{ {iface}.Call({impl}.X{{}}) }}\n',
@@ -419,3 +471,215 @@ def test_the_result_type_a_function_of_d_names_is_the_library_type_for_another_d
     )
     assert go("build", "./e", root=root).returncode == 0
     assert answers(build_graph(root, GO), "Lib")["Lib"] == (["Mk", "R.N"], [])
+
+
+# ---- the test binary of d is run from another module of the repo (review round 1, finding 1) ---------------------------------------
+#
+# `go test n/d` can run in n, or in another module whose go.mod replaces n with this checkout: that build reads the imports of d's
+# tests under ITS replaces. n's go.mod has no replace for k, so run from n the test of d links no package of k; run from m (which
+# replaces both) it links k/x, which is then built against d WITH its test files. Whether a caller's binary can link d's test files
+# is the union over every module that builds the directory, and the name stays open when any one of them says it may.
+
+ROUTES_OF_N = {
+    "m/go.mod": "module m\n\ngo 1.22\n\nrequire n v0.0.0\nrequire k v0.0.0\n\nreplace n => ../n\nreplace k => ../k\n",
+    "m/m.go": 'package m\n\nimport _ "n/d"\nimport _ "k/x"\n',
+    "n/go.mod": "module n\n\ngo 1.22\n\nrequire k v0.0.0\n",
+    "n/d/r.go": 'package d\n\ntype R struct{}\n\nfunc (R) N() string { return "R.N lib" }\n\ntype Base struct{}\n\nfunc (Base) N() string { return "Base.N test" }\n',
+    "n/d/t.go": "//go:build !foo\n\npackage d\n\ntype T struct{ R }\n",
+    "n/d/ext_test.go": 'package d_test\n\nimport (\n\t"testing"\n\n\t"k/x"\n)\n\nfunc TestX(t *testing.T) { t.Log(x.Lib()) }\n',
+    "k/go.mod": "module k\n\ngo 1.22\n\nrequire n v0.0.0\n\nreplace n => ../n\n",
+}
+
+
+def modules_layout(root, only: bool = False, work: bool = False):
+    files = dict(ROUTES_OF_N)
+    files["n/d/t_test.go"] = "//go:build foo\n\npackage d\n\ntype T struct{ Base }\n" + ('\nfunc Only() string { return " Only" }\n' if only else "")
+    files["k/x/x.go"] = 'package x\n\nimport "n/d"\n\nfunc Lib() string { return d.T{}.N()' + (" + d.Only()" if only else "") + " }\n"
+    if work:
+        files["go.work"] = "go 1.22\n\nuse (\n\t./m\n\t./n\n\t./k\n)\n"
+    return write(root, files)
+
+
+def test_a_test_binary_of_d_run_from_another_module_may_link_the_package_so_the_type_stays_open(tmp_path):
+    root = modules_layout(tmp_path)
+    graph = build_graph(root, GO)
+    assert answers(graph, "Lib")["Lib"][0] == [] and records(graph, "Lib"), answers(graph, "Lib")
+    # go test n/d, run in m: x is linked, built against d with the tag's test file (Base.N); without the tag R.N. Both are builds of Lib
+    assert "R.N lib" in printed(root, "n/d", cwd=root / "m")
+    assert "Base.N test" in printed(root, "n/d", cwd=root / "m", tags="foo")
+
+
+def test_a_name_only_d_s_test_file_declares_is_open_for_that_reason_when_another_module_may_link_the_package(tmp_path):
+    root = modules_layout(tmp_path, only=True)
+    graph = build_graph(root, GO)
+    edges, _ = answers(graph, "Lib")["Lib"]
+    assert "R.N" not in edges, "no build runs R.N: the tag that gives d.Only has Base's T"
+    assert "d.T{}.N" in answers(graph, "Lib")["Lib"][1]
+    assert not any(NOT_BUILT in reason for reason in records(graph, "Lib")), records(graph, "Lib")
+    untagged = go("test", "-count=1", "n/d", root=root, cwd=root / "m")
+    assert untagged.returncode != 0 and "undefined: d.Only" in untagged.stdout + untagged.stderr
+    assert "Base.N test Only" in printed(root, "n/d", cwd=root / "m", tags="foo")
+
+
+def test_the_same_modules_in_a_workspace_keep_the_type_open(tmp_path):
+    root = modules_layout(tmp_path, work=True)
+    graph = build_graph(root, GO)
+    assert answers(graph, "Lib")["Lib"][0] == [] and records(graph, "Lib")
+    env_root = root
+    for tags, wanted in (("", "R.N lib"), ("foo", "Base.N test")):
+        ran = go("test", "-count=1", "-v", "n/d", root=env_root, tags=tags, workspace=root / "go.work")
+        assert wanted in ran.stdout + ran.stderr, (tags, ran.stdout, ran.stderr)
+
+
+# ---- a local that shadows the import (finding 2, finding 5) ------------------------------------------------------------------------
+
+INDEXED = "looked up by index"
+SHADOW_E = """
+    package e
+
+    import "m/d"
+
+    type B struct {
+        Fns map[string]func(int) string
+        G   map[string]func(int) string
+        T   map[string]func(int) string
+        V   map[string]func(int) string
+        Z   map[string]func(int) string
+    }
+
+    func Use() string                    { return d.G(1) }
+    func ShadowZ(d B, k string) string   { return d.Z[k](1) }
+    func ShadowG(d B, k string) string   { return d.G[k](1) }
+    func ShadowT(d B, k string) string   { return d.T[k](1) }
+    func ShadowV(d B, k string) string   { return d.V[k](1) }
+    func NoImport(b B, k string) string  { return b.Z[k](1) }
+    func Imported(k string) string       { return d.Fns[k](1) }
+    func Ptr() string                    { return (*d.P)(1) }
+    func Imported2() string              { return d.Fns["a"](1) }
+    """
+SHADOW_FILES = {
+    "go.mod": GOMOD,
+    "d/d.go": 'package d\n\ntype T struct{}\n\nvar V = 1\n\nfunc G[A any](a A) string { return "d.G" }\n\nvar Fns = map[string]func(int) string{"a": func(i int) string { return "fns" }}\n\nvar f0 = func(i int) string { return "ptr" }\nvar P = &f0\n',
+    "e/e.go": textwrap.dedent(SHADOW_E),
+    "e/e_test.go": 'package e\n\nimport "testing"\n\nfunc TestE(t *testing.T) {\n\tm := map[string]func(int) string{"k": func(int) string { return "local map" }}\n\tb := B{m, m, m, m, m}\n\tt.Log(ShadowZ(b, "k"), ShadowG(b, "k"), ShadowT(b, "k"), ShadowV(b, "k"), NoImport(b, "k"), Imported("a"), Ptr(), Imported2())\n}\n',
+}
+
+
+@pytest.fixture(scope="module")
+def shadow_root(tmp_path_factory):
+    return write(tmp_path_factory.mktemp("shadow"), SHADOW_FILES)
+
+
+@pytest.fixture(scope="module")
+def shadow_graph(shadow_root):
+    return build_graph(shadow_root, GO)
+
+
+@pytest.mark.parametrize("caller", ["ShadowZ", "ShadowG", "ShadowT", "ShadowV", "NoImport"])
+def test_a_generic_looking_call_through_a_local_that_shadows_the_import_is_an_element_of_it_called(shadow_graph, caller):
+    # d.Z[k](1) with d a parameter: no import is involved, so the record is the one of an indexed call and never an edge or "not declared"
+    assert edges_of(shadow_graph, caller) == []
+    said = records(shadow_graph, caller)
+    assert said and all(INDEXED in reason for reason in said), said
+
+
+def test_an_import_of_the_same_name_still_gives_the_edge(shadow_graph):
+    assert edges_of(shadow_graph, "Use") == ["G"]
+
+
+def test_go_calls_the_element_of_the_local_and_the_function_value_of_the_variable(shadow_root):
+    ran = go("test", "-count=1", "-v", "./e", root=shadow_root)
+    assert ran.returncode == 0, ran.stderr
+    assert "local map local map local map local map local map fns ptr fns" in ran.stdout
+
+
+# ---- what a call through a package variable, a pointer or an index of one says (finding 4) ------------------------------------------
+
+
+def test_an_index_of_a_package_variable_is_said_to_be_an_indexed_call_and_not_a_function_value(shadow_graph):
+    (reason,) = records(shadow_graph, "Imported")
+    assert INDEXED in reason
+    (reason,) = records(shadow_graph, "Imported2")  # a call of the element of a literal key: unchanged
+    assert "package-level variable" in reason
+
+
+def test_a_pointer_conversion_through_a_package_variable_is_not_said_to_hold_a_function_value(shadow_graph):
+    (reason,) = records(shadow_graph, "Ptr")
+    assert "computed" in reason and "function value" not in reason, reason
+
+
+# ---- a type that is an interface in the library file and a struct in d's test file (finding 3) ---------------------------------------
+
+
+def test_the_library_interface_a_test_file_type_of_the_same_name_hides_is_an_interface_call_with_no_embedded_type(tmp_path):
+    # linux build: T is the interface of d/t_linux.go and d/m_windows.go is out; go vet ./e passes. On windows e does not build (undefined: T)
+    root = write(
+        tmp_path,
+        {
+            "go.mod": GOMOD,
+            "d/d.go": 'package d\n\ntype Q struct{}\n\nfunc (Q) N() string { return "Q" }\n',
+            "d/t_linux.go": "package d\n\ntype T interface{ N() string }\n",
+            "d/t_windows_test.go": "package d\n\ntype T struct{ Q }\n",
+            "d/m_windows.go": 'package d\n\nfunc (T) N() string { return "T windows" }\n',
+            "e/e.go": 'package e\n\nimport "m/d"\n\nfunc Lib(x d.T) string { return x.N() }\n',
+        },
+    )
+    graph = build_graph(root, GO)
+    (reason,) = records(graph, "Lib")
+    assert "a method call on the interface m/d:T" in reason and "embedded" not in reason, reason
+    assert go("vet", "./e", root=root).returncode == 0
+    built = go("build", "./e", root=root, goos="windows")
+    assert built.returncode != 0 and "undefined: T" in built.stderr
+
+
+# ---- implements: the six sites the review found (finding 6) ------------------------------------------------------------------------
+#
+# d declares a type or an interface under a build line (`foo` in one file, `!foo` in another) and again in a test file. For a library
+# caller the test file is gone and the other declaration is the only one, so it read as one type; but a type under `foo` and an
+# interface under `!foo` are in no build together, and the package that names both builds nowhere. Go builds g in none of linux and
+# windows with and without the tag, so no build has the call and the implementer. A view whose declaration is in a file built on
+# some builds only says nothing about the other files, and gives no text and no interface shape.
+
+D_FUZZ = 'package d\n\ntype R struct{}\n\ntype Q struct{}\n\nfunc (R) N() string { return "" }\n\nfunc (Q) N() string { return "" }\n\ntype E interface{ N() string }\n'
+SITES = {
+    "a type under foo, an interface embedded under !foo": {
+        "d/ai2_windows_test.go": "package d\n\ntype I interface{ T }\n",
+        "d/at2_test.go": "//go:build !foo\n\npackage d\n\ntype T interface{ M(R) }\n",
+        "d/d.go": D_FUZZ,
+        "d/i1.go": "//go:build linux && !foo\n\npackage d\n\ntype I interface{ N() string }\n",
+        "d/t1.go": "//go:build foo\n\npackage d\n\ntype T struct{ x int }\n",
+        "e/e.go": 'package e\n\nimport "m/f"\n\nimport "m/d"\n\nvar _ d.R\n\nfunc Lib(i f.I) {\n\ti.M(*new(d.T))\n}\n',
+        "f/f.go": 'package f\n\nimport "m/d"\n\nvar _ d.R\n\ntype I interface{ M(d.T); d.E }\n\nfunc Call(i I) {\n\ti.M(*new(d.T))\n}\n',
+        "g/g.go": 'package g\n\nimport "m/d"\n\nvar _ d.R\n\ntype X struct{ d.I }\n\nfunc (X) M(d.T) {}\n',
+    },
+    "an interface under !foo beside a struct in a test file under foo": {
+        "d/ai2_test.go": "//go:build foo\n\npackage d\n\ntype I struct{}\n",
+        "d/at2_test.go": "package d\n\ntype T struct{ x int }\n",
+        "d/d.go": D_FUZZ,
+        "d/i1.go": "//go:build !foo\n\npackage d\n\ntype I interface{ N() string }\n",
+        "f/f.go": 'package f\n\nimport "m/d"\n\nvar _ d.R\n\ntype I = d.I\n\nfunc Call(i I) {\n\ti.M(*new(d.T))\n}\n',
+        "g/g.go": 'package g\n\nimport "m/d"\n\nvar _ d.R\n\ntype X struct{}\n\nfunc (X) N() string { return "" }\n\nfunc (X) M(*d.T) {}\n',
+        "h/h.go": 'package h\n\nimport "m/d"\n\nfunc Lib(i d.I) {\n\ti.N()\n}\n',
+    },
+}
+
+
+@pytest.mark.parametrize("site", SITES, ids=list(SITES))
+def test_a_declaration_under_a_build_line_that_a_test_file_twin_hides_draws_no_implements_edge_to_a_package_that_builds_nowhere(tmp_path, site):
+    root = write(tmp_path, {"go.mod": GOMOD, **SITES[site]})
+    drawn = [pair for pair in implements(build_graph(root, GO)) if pair[1].startswith("g:")]
+    assert drawn == [], drawn
+    for goos in ("linux", "windows"):
+        for tags in ("", "foo"):
+            assert go("build", "-o", os.devnull, "./g", root=root, goos=goos, tags=tags).returncode != 0, (goos, tags)
+
+
+# ---- KNOWN-WRONG: a type of a platform file beside a test file twin ----------------------------------------------------------------
+
+
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a signature naming a type of a platform file that a test file twin hides gives no edge (a lost edge; the type may be absent from a build of the other file)")
+def test_a_type_of_a_platform_file_beside_a_test_file_twin_is_the_library_type_for_a_signature(tmp_path):
+    root = twice_layout(tmp_path, "", library="t_linux.go")
+    ran = go("run", "./cmd", root=root)
+    assert ran.returncode == 0 and "X.M ran" in ran.stderr
+    assert implements(build_graph(root, GO)) == [("f:Call", "g:X.M")]

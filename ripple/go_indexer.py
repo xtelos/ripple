@@ -406,6 +406,9 @@ class TypeInfo:
         self.interface_embedded: list = []
         self.methods: dict[str, list[FuncDecl]] = {}  # more than one declaration of a name only under build constraints
         self.damaged = False
+        # a view (Resolver.type_view) whose declarations are in files built on some builds only (a platform file, a build line): the
+        # type is there in those builds alone, so the text of it, and the interface it is, say nothing about a build of another file
+        self.conditional = False
 
     @property
     def ambiguous(self) -> bool:
@@ -1706,7 +1709,8 @@ class Resolver:
         declarations for the test binary of d and one for every other build, which has the library file alone. The package's own
         TypeInfo when no declaration is hidden (a caller in d itself, in d's external test package, or in a directory whose test
         binary may link d's test files: every one of them keeps the ambiguity); None when every declaration is hidden. The view
-        shares the methods of the type (the walk filters them by file) and is kept, one object for each set of declarations."""
+        shares the methods of the type (the walk filters them by file), none for an interface, and is kept, one object for each set
+        of declarations."""
         declared = package.types.get(name)
         specs = package.type_specs.get(name, ())
         if declared is None or not specs:
@@ -1719,9 +1723,11 @@ class Resolver:
         key = (id(package), name, tuple(id(s[1]) for s in seen))
         if key not in self.type_views:
             view = TypeInfo(package, name)
-            view.methods = declared.methods
             for info, spec, damaged in seen:
                 self.program.fill_type(view, info, spec, damaged)
+            # an interface has no declared methods (a method declared on the name belongs to a build where the name is another type)
+            view.methods = {} if view.kind == "interface" else declared.methods
+            view.conditional = any(info.constrained for info, _, _ in seen)
             self.type_views[key] = view
         return self.type_views[key]
 
@@ -1729,7 +1735,8 @@ class Resolver:
         """What `package.member` is when the file being read names a name of another repo package: ("func", decls) for the
         declarations of a function it has, ("type", ty) for a type (a conversion: no code runs), or ("open", reason) for a name
         that proves to be neither: declared as more than one thing in the files it has (CONFLICT), declared in a way a file ripple
-        could not read may change (unread), only in _test.go files of another directory, a variable, or no name ripple read."""
+        could not read may change (unread), only in _test.go files of another directory, or no name ripple read; or ("var", reason)
+        for a package variable, which a call reads as a function value and the other routes read as what they are."""
         kinds = self.kinds(package, member)
         if len(kinds) > 1:
             return ("open", CONFLICT)
@@ -1742,7 +1749,7 @@ class Resolver:
         if "type" in kinds:
             return ("type", self.named(self.type_view(package, member)))
         if "var" in kinds:
-            return ("open", PACKAGE_VARIABLE)
+            return ("var", PACKAGE_VARIABLE)  # a call of it holds a function value; a pointer conversion or an index of it does not say that
         return ("open", OTHER_PACKAGE_NAME)
 
     def in_every_build(self, decl: FuncDecl) -> bool:
@@ -1960,8 +1967,19 @@ class Resolver:
         key = ("test may link", directory)
         if key not in self.links:
             roots = [p for p in self.program.packages.values() if p.dir == directory]
-            main = self.main_module(directory)
-            found = self.closure(roots, True, main, every_file=True) if main is not None and roots else None
+            module = self.main_module(directory)
+            found = None
+            if module is not None and roots:
+                # `go test n/d` can be run from n, from another module of the repo whose go.mod replaces n with this checkout, or from
+                # a workspace that uses it, and each reads the imports of d's tests under ITS replaces: the union of what they link
+                # is what some test binary of d may link, and one that cannot be placed leaves the answer unknown
+                found = set()
+                for main in self.program.modules.governors(module):
+                    part = self.closure(roots, True, main, every_file=True)
+                    if part is None:
+                        found = None
+                        break
+                    found |= part
             if found is not None and (self.program.unread_text or any(p.unreadable for p in found)):
                 found = None
             self.links[key] = found
@@ -2177,7 +2195,7 @@ class Resolver:
 
     def canonical_declared(self, declared: TypeInfo | None, depth: int) -> str | None:
         """The canonical text of a repo type: its id, or the text of what a settled alias names."""
-        if declared is None or declared.declarations != 1 or declared.damaged or declared.tparams or declared.kind == "undeclared":
+        if declared is None or declared.declarations != 1 or declared.damaged or declared.tparams or declared.kind == "undeclared" or declared.conditional:
             return None
         if declared.package.unreadable:
             return None
@@ -2224,7 +2242,7 @@ class Resolver:
         return found
 
     def _interface_shape(self, iface: TypeInfo, seen: frozenset):
-        if iface.kind != "interface" or iface.declarations != 1 or iface.damaged or iface.tparams or iface.package.unreadable or iface.file.dots:
+        if iface.kind != "interface" or iface.declarations != 1 or iface.damaged or iface.tparams or iface.package.unreadable or iface.file.dots or iface.conditional:
             return None
         body = field_of(iface.node, "type")
         if body is None or body.type != "interface_type":
@@ -2679,10 +2697,29 @@ class Resolver:
         universe name is it, and the file imports it."""
         if operand.type != "identifier":
             return None
-        name = text(operand)
-        if env.local(name) is not None or env.info.package.names.get(name) or name in UNIVERSE_FUNCTIONS | UNIVERSE_TYPES | UNIVERSE_VALUES:
+        return self.import_by_name(text(operand), env)
+
+    def import_by_name(self, name: str, env: Env) -> Import | None:
+        """The import a name written before a dot names: None when a local, a package-level name or a universe name is that name."""
+        if self.shadows(name, env):
             return None
         return self.import_entry(env.info, name)
+
+    @staticmethod
+    def shadows(name: str, env: Env) -> bool:
+        """Whether a local, a package-level name of the file's own package or a universe name is `name`: it is no package qualifier."""
+        return env.local(name) is not None or bool(env.info.package.names.get(name)) or name in UNIVERSE_FUNCTIONS | UNIVERSE_TYPES | UNIVERSE_VALUES
+
+    def shadowed_qualifier(self, node, env: Env) -> bool:
+        """Whether `d.X` (an expression or a qualified type: the grammar reads `d.Z[k](1)` with the second) is written with a first
+        name that is a value of the file, so that the call is made of a field or an element of it and no import is involved."""
+        node = unwrap(node, ("parenthesized_expression",))
+        if node.type == "qualified_type":
+            return self.shadows(text(field_of(node, "package")), env)
+        if node.type == "selector_expression":
+            operand = field_of(node, "operand")
+            return operand.type == "identifier" and self.shadows(text(operand), env)
+        return False
 
     def is_unbound(self, name: str, env: Env) -> bool:
         """An identifier no scope declares and no import of the file is named for."""
@@ -2755,14 +2792,17 @@ class Resolver:
         self.expr(field_of(node, "operand"), env)
         if ty is not None and ty.type == "generic_type":
             function = field_of(ty, "type")
+            if self.shadowed_qualifier(function, env):
+                self.unresolved(node, shown(ty), INDEXED_FUNCTION)  # `d.Z[k](1)` with d a value: an element of a field is called, whatever d.Z the import has
+                return None
             member = self.repo_member(function, env)
             if member is not None:  # `d.G[int](x)`: what d.G is for this file is package_name's, and a name that proves to be neither a function nor a type is a record, not silence
                 how, found = self.package_name(*member)
                 if how == "func":
                     self.edge(found, node)
                     return self.first(self.results_of(found), want_tuple)
-                if how == "open":
-                    self.unresolved(node, shown(ty), found)
+                if how in ("open", "var"):
+                    self.unresolved(node, shown(ty), INDEXED_FUNCTION if how == "var" else found)  # `d.Fns[k](1)` calls an element of the variable
                     return None
                 return found
             found = self.function_named(function, env)
@@ -2805,7 +2845,7 @@ class Resolver:
             entry = self.qualifier(field_of(node, "operand"), env)
             member = text(field_of(node, "field"))
         elif node.type == "qualified_type":
-            entry = self.import_entry(env.info, text(field_of(node, "package")))
+            entry = self.import_by_name(text(field_of(node, "package")), env)
             member = text(field_of(node, "name"))
         if entry is None or entry.kind != "repo" or not self.hidden_name(entry.package, member):
             return None
@@ -2817,7 +2857,7 @@ class Resolver:
         if node.type == "selector_expression":
             entry, member = self.qualifier(field_of(node, "operand"), env), text(field_of(node, "field"))
         elif node.type == "qualified_type":
-            entry, member = self.import_entry(env.info, text(field_of(node, "package"))), text(field_of(node, "name"))
+            entry, member = self.import_by_name(text(field_of(node, "package")), env), text(field_of(node, "name"))
         else:
             return None
         return (entry.package, member) if entry is not None and entry.kind == "repo" and entry.package is not None else None
@@ -2835,7 +2875,7 @@ class Resolver:
             entry = self.qualifier(field_of(node, "operand"), env)
             member = text(field_of(node, "field"))
         elif node.type == "qualified_type":
-            entry = self.import_entry(env.info, text(field_of(node, "package")))
+            entry = self.import_by_name(text(field_of(node, "package")), env)
             member = text(field_of(node, "name"))
         if (
             entry is not None
@@ -3032,7 +3072,7 @@ class Resolver:
                 return self.first(self.results_of(found), want_tuple)
             if how == "type":
                 return found  # a conversion
-            self.unresolved(node, written, found)
+            self.unresolved(node, written, found)  # "open" and "var" alike
             return None
         if kind == "cgo":
             self.unresolved(node, written, CGO)  # C code may call any //export-ed Go function of the repo

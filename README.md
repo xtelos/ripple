@@ -706,11 +706,20 @@ unresolved for another reason (a generic call or a conversion written through a 
 another in a test file of `d` (a function in `d/f_linux.go`, a variable in `d/f_windows_test.go`) is the library one for a caller
 that cannot see the test file, so `d.F()` in `e` draws its edge, and a type declared in both is the library type for it; for a
 caller that may see the test file (`d`'s external test package, a library file `d`'s tests link) it is still a name with two
-meanings, so a call through it stays unresolved, and a generic call, a conversion or a pointer conversion through it says so
-instead of leaving no record. The type a result names (`func Mk() T` in `d/d.go`) is read from `d`'s own file, which has both
-declarations, so it stays one ambiguous type for every caller (a lost edge, never a wrong one). The type text that decides
-whether a type implements an interface reads a type `d.T` through the test files the file that writes it has: a type only `d`'s
-tests declare is no type of a package no test binary of `d` links, which no program builds, so no `implements` edge goes there. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
+meanings, so a call through it stays unresolved, and a generic call or a pointer conversion through a name that may be a
+function says so instead of leaving no record (a conversion to a type that is a type in every file it has runs no code and has no
+record). Whether a test binary of `d` may link a package is read under every module that can build `d`: `go test n/d` run from
+another module of the repo whose `go.mod` replaces `n` with the checkout reads `d`'s tests' imports under that module's replaces,
+so the union of what they link counts, and one that cannot be placed leaves the name open. A name written before a dot that a local,
+a parameter or a package-level name of the file is (`d.Z[k](1)` with `d` a value) is no package qualifier: the call is an element of
+a field called by index and says so, whatever `d.Z` the import has. A type that is an interface in a library file and a struct in a
+test file is an interface for the library caller, with no methods of its own. The type a result names (`func Mk() T` in
+`d/d.go`) is read from `d`'s own file, which has both declarations, so it stays one ambiguous type for every caller (a lost edge,
+never a wrong one). The type text that decides whether a type implements an interface reads a type `d.T` through the test files the
+file that writes it has: a type only `d`'s tests declare is no type of a package no test binary of `d` links, which no program
+builds, so no `implements` edge goes there. When what is left of the type after the hidden test files is declared in a file built
+on some builds only (a platform file, a build line), it says nothing about another file's build (`foo` here and `!foo` there are in
+no build together), so such a type gives no text and no interface shape: the edge is not drawn. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
 a helper that `export_test.go` exports) is as sure for the external test package as for the package's own tests, and not
 sure for a library file or another directory's tests. Every memo is keyed on what the calling file changes about its answer
 (the declarations its build has, how a name reads in it), so a call's answer does not depend on which call was resolved
