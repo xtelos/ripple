@@ -1320,6 +1320,10 @@ class Build:
         dependencies = " ".join(script.coordinates)
         engine = bool(re.search(r"junit-jupiter(?![\w\-])|junit-jupiter-engine", dependencies)) or script.jupiter_line
         vintage = "junit-vintage-engine" in dependencies
+        launcher = "junit-platform-launcher" in dependencies or script.jupiter_line  # (Gradle 9 cannot start the test task without it: `useJUnitJupiter` adds it)
+        if framework == "platform" and engine and not launcher:
+            why = f"the build script of {where} uses the JUnit Platform and ripple does not see junit-platform-launcher in its dependencies, without which Gradle 9 cannot start the test task"
+            return (None, why, why)
         if framework == "platform":
             jupiter = None if engine else f"the build script of {where} uses the JUnit Platform and ripple does not see the Jupiter engine in its dependencies (junit-jupiter), so a JUnit 5 test may never be discovered"
             junit4 = None if vintage else f"the test task of {where} uses the JUnit Platform without junit-vintage-engine, so a JUnit 4 test is never run"
@@ -2062,7 +2066,7 @@ class Collector:
             return TEMPLATE
         if m.ret != "void":
             return NON_VOID.format(ret=m.ret)
-        types = [self.ji.strip_type(w)[0].rsplit(".", 1)[-1] for w, _ in m.params]
+        types = [self.ji.strip_type(w)[0].rsplit(".", 1)[-1] + "[]" * self.ji.strip_type(w)[1] for w, _ in m.params]  # (`TestInfo...` is an array: nothing supplies it)
         if kind in ("test", "repeated"):
             allowed = SUPPLIED | ({"RepetitionInfo"} if kind == "repeated" else set())
             odd = [x for x in types if x not in allowed]

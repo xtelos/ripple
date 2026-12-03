@@ -2048,3 +2048,58 @@ def test_a_junit4_class_with_a_rule_field_that_is_not_public_has_no_id_because_j
     assert graph.test_ids == {} and part in reason_of(graph, "com.acme.XTest.t()"), reason_of(graph, "com.acme.XTest.t()")
     good = body.replace(field, "@Rule public TemporaryFolder tmp = new TemporaryFolder();")
     assert list(graph_of(make_repo(one_test("import org.junit.*;", good, deps=JUNIT4))).test_ids) == ["com.acme.XTest.t()"]
+
+
+# ---- round 2, found by running every listed id (A2): ids that fail on intact code --------------------------------------------------
+
+
+@needs_parser
+def test_a_test_method_with_a_varargs_testinfo_has_no_id_because_nothing_supplies_an_array(make_repo):
+    """`@Test void varargs(TestInfo... i)`: Jupiter supplies a TestInfo, not an array of them, and the test fails with a ParameterResolutionException."""
+    body = "    @Test void ok(TestInfo i) { new Cart().add(1); }\n    @Test void varargs(TestInfo... i) { new Cart().add(1); }"
+    graph = graph_of(make_repo(one_test("import org.junit.jupiter.api.*;", body)))
+    assert list(graph.test_ids) == ["com.acme.XTest.ok(TestInfo)"] and "only an extension supplies" in why(graph, "com.acme.XTest.varargs(TestInfo...)")
+
+
+@needs_parser
+def test_a_gradle_script_on_the_junit_platform_without_the_launcher_has_no_id_because_gradle_9_cannot_start_the_task(make_repo):
+    """cases/g_nolauncher (measured on Gradle 9.9.1): `Failed to load JUnit Platform`, nothing runs."""
+    graph = graph_of(make_repo(gradle(PLATFORM.replace("  testRuntimeOnly 'org.junit.platform:junit-platform-launcher'\n", ""))))
+    assert graph.test_ids == {} and "junit-platform-launcher" in reason_of(graph), reason_of(graph)
+
+
+# ---- round 2, mutations of the new rules that no test killed -------------------------------------------------------------------------
+
+
+@needs_parser
+def test_a_test_source_helper_nothing_calls_is_named_when_it_runs_a_function_with_an_unresolved_call(make_repo):
+    """The walk up from `Svc.first()` ends at `Fix.run()`: a function of a test source file that nothing calls (JUnit may, by reflection, as it does a
+    @MethodSource factory), so which test runs it is not known."""
+    files = helper_files({
+        "src/main/java/com/acme/Svc.java": f"package com.acme;\npublic class Svc {{ public int first() {{ return {UNRESOLVED_RECEIVER}.wrap(); }} }}\n",
+        T + "Fix.java": "package com.acme;\nclass Fix { static int run() { return new Svc().first(); } }\n",
+    })  # fmt: skip
+    found = entries_of(queries.impact(graph_of(make_repo(files)), "Cart.add", limit=500))
+    assert "com.acme.Fix.run()" in found and "1 call of the repo lead from it to `com.acme.Svc.first()`" in found["com.acme.Fix.run()"]["reason"]
+
+
+@needs_parser
+def test_an_unresolved_call_that_names_its_receiver_or_its_argument_count_names_only_what_it_can_reach(make_repo):
+    """`2 overloads of send on com.acme.Svc take 1 arguments` is a call on a Svc with one argument: it cannot run `Svc.push(int,int)` (two parameters) and
+    a call on an `Other` cannot run `Svc.send`. A receiver ripple cannot type proves nothing, and the name decides."""
+    unknown = "org.springframework.Factory.make()"
+    files = helper_files({
+        "src/main/java/com/acme/Svc.java": "package com.acme;\npublic class Svc {\n    public void send(Object o) { new Cart().add(1); }\n    public void send(String s) { }\n    public void push(int a, int b) { new Cart().add(1); }\n    public void push(Object o) { }\n    public void push(String s) { }\n}\n",
+        "src/main/java/com/acme/Other.java": "package com.acme;\npublic class Other {\n    public void send(Object o) { }\n    public void send(String s) { }\n}\n",
+        T + "SvcTest.java": f"package com.acme;\n{JUP_IMPORT}class SvcTest {{\n    @Test void sendOnSvc() {{ new Svc().send({unknown}); }}\n    @Test void pushOnSvc() {{ new Svc().push({unknown}); }}\n}}\n",
+        T + "OtherTest.java": f"package com.acme;\n{JUP_IMPORT}class OtherTest {{ @Test void sendOnOther() {{ new Other().send({unknown}); }} }}\n",
+        T + "UntypedTest.java": f"package com.acme;\n{JUP_IMPORT}class UntypedTest {{ @Test void untyped() {{ {unknown}.send(1); }} }}\n",
+    })  # fmt: skip
+    graph = graph_of(make_repo(files))
+    for sid in ("com.acme.SvcTest.sendOnSvc()", "com.acme.SvcTest.pushOnSvc()", "com.acme.OtherTest.sendOnOther()"):
+        assert any(u.caller == sid and "overloads of" in u.reason for u in graph.unresolved), sid  # the premise: each call names its receiver and its count
+    found = entries_of(queries.impact(graph, "Cart.add", limit=500))
+    assert "com.acme.SvcTest.sendOnSvc()" in found  # a call on a Svc, one argument: it may be send(Object)
+    assert "com.acme.SvcTest.pushOnSvc()" not in found  # one argument: push(int,int), the only push that reaches Cart.add, takes two
+    assert "com.acme.OtherTest.sendOnOther()" not in found  # a call on an Other cannot run Svc.send
+    assert "com.acme.UntypedTest.untyped()" in found  # no receiver type to go by: the name decides
