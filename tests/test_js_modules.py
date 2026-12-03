@@ -238,7 +238,9 @@ def test_a_relative_import_that_names_no_file_under_root_dirs_is_unresolved_and_
     )
     assert modules.resolve("./g", "src/a.ts")[0] == "unresolved" and "rootDirs" in modules.resolve("./g", "src/a.ts")[1]
     assert modules.resolve("../x", "src/a.ts") == ("repo", "x")
-    assert modules.resolve("../x/", "src/a.ts") == ("repo", "x/index")
+    # Vite loads x.ts for `../x/` (run), tsc and esbuild the directory's index: not one file, so unresolved (see test_js_resolver_exts.py)
+    kind, why = modules.resolve("../x/", "src/a.ts")
+    assert kind == "unresolved" and "x.ts" in why and "x/index.ts" in why, (kind, why)
 
 
 def test_an_import_of_a_declaration_file_by_name_is_unresolved_and_never_a_package(make_repo):

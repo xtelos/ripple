@@ -157,6 +157,24 @@
     "c.js|./z": "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file",
     "d.jsx|./z": "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file",
     "e.mjs|./z": "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file",
-    "f.cjs|./z": "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file"
+    "f.cjs|./z": "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file",
+    "a.ts|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "a.ts|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "a.ts|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index",
+    "b.tsx|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "b.tsx|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "b.tsx|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index",
+    "c.js|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "c.js|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "c.js|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index",
+    "d.jsx|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "d.jsx|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "d.jsx|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index",
+    "e.mjs|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "e.mjs|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "e.mjs|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index",
+    "f.cjs|./x/": "Vite takes the file for `./x/` with a trailing slash too, the compiler the directory's index",
+    "f.cjs|./y/": "Vite takes the file for `./y/` with a trailing slash too, the compiler the directory's index",
+    "f.cjs|./z/": "Vite takes the file for `./z/` with a trailing slash too, the compiler the directory's index"
   }
 }

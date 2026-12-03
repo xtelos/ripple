@@ -474,9 +474,14 @@ or `.mts` beside the `.ts` a TypeScript importer names is a rival to it (Vite ta
 where a `.js` beside a `.ts` is still read as the build output of it. An earlier `paths` target written as a JSON file
 (`"@/x": ["a/x.json", "b/x.js"]`) is the data file esbuild and tsc both load, so the import is a package (it was unresolved),
 unless an earlier target holds anything else, or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to
-the later target) or a link to code, which stay unresolved. Not modelled: a trailing slash on a relative path (`./lib/`), which
-Vite loads as the file `lib.js`, `lib.mjs` or `lib.json` where the compiler and esbuild take the directory, so `./lib/` beside only
-`lib.mjs` is `missing` and beside `lib.js` and `lib/index.js` is an edge to the index. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
+the later target) or a link to code, which stay unresolved. A directory written with a trailing slash (`./lib/`, `../lib/`), or as `.`,
+`./`, `..` or `../`, is the directory's index file to Node's require, esbuild and the compiler, and Vite (its dev server and `vite build`)
+tries the file of the directory's name first: it loads `lib.js`, `lib.mjs`, `lib.mts`, `lib.ts` or `lib.json` for `./lib/`, beside
+`lib/index.js` too, and `src.js` beside the directory `src` for `.` and `..`, and `vite build` also loads `lib.cjs`. So where such a
+file is beside the directory the import is unresolved and names both files (`./lib/` beside only `lib.mjs` was `missing`, and beside
+`lib.js` and `lib/index.js` an edge to the index), and `./lib/` beside only `lib.cts` is still `missing`. A directory with only its
+index (`./lib/`, `.`, `..`) keeps its edge. A `paths` target written with a trailing slash (`"@/x": ["a/lib/"]`) is read the same way,
+with esbuild in Vite's place: it loads `a/lib.js` first where tsc takes `a/lib/index.js`. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
 `require.main.exports.f()`, `new exports.C()`, `<exports.C />`, `process.mainModule.exports.f()`, `require.resolve(...)`)
 reaches the modules' own objects (this file's exports, the loader, the entry module), which ripple does not follow, so in a
 JavaScript or TypeScript file it is unresolved and never counted as outside the repo. Only a declaration of the name that gives

@@ -56,6 +56,7 @@ CONFIGS = {
     "paths-txt-js": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/x.txt", "b/x.js"]}}})},
     "paths-svg-js": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/x.svg", "b/x.js"]}}})},
     "paths-upper-js": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/x.JSON", "b/x.js"]}}})},
+    "paths-slash-js": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/lib/"], "@/y/*": ["a/*/"]}}})},
     "paths-json-only-js": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/x.json"]}}})},
     "paths-exact-js-then-star": {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".", "paths": {"@/x": ["a/x.json"], "*": ["b/*"]}}})},
 }
@@ -176,7 +177,7 @@ def test_a_reason_for_a_written_stylesheet_or_addon_says_what_node_does_with_a_w
 )
 def test_a_file_only_vites_build_adds_cjs_to_is_unresolved_never_missing(make_repo, importer, files, spec):
     """`vite build` loaded src/lib.cjs for `./lib` (its commonjs plugin adds .cjs when nothing else matches); esbuild, tsc and Node's require
-    resolve nothing. A path one tool loads is no missing path. (A trailing slash is the sibling KNOWN-WRONG rows of the table.)"""
+    resolve nothing. A path one tool loads is no missing path. (A trailing slash is section 4.)"""
     kind, why = resolve(make_repo, files, importer, spec)
     assert kind == "unresolved" and "src/lib.cjs" in why and "Vite" in why, (kind, why)
 
@@ -399,6 +400,140 @@ def test_a_cjs_file_in_a_directory_the_walk_skips_that_appears_is_not_served_fro
     assert not hit and not any("lib.cjs" in u.reason for u in graph.unresolved)
 
 
+# ---- 4: a trailing slash, `.` and `..`
+#
+# Run through Node require, Node ESM, esbuild, Vite (library build and dev `pluginContainer.resolveId`) and tsc: for `./lib/`, `../lib/`, `.`, `./`,
+# `..` and `../` Node's require, esbuild and tsc take the directory's index file and nothing else (they resolve nothing for `./lib/` beside only
+# lib.js). Vite, dev and build, tries the file of the directory's name first: it loaded src/lib.js, src/lib.json, src/lib.mjs, src/lib.mts and
+# src/lib.ts for `./lib/` (also for `../lib/`), beside src/lib/index.js too, and src.js beside the directory src for `.`, `./`, `..` and `../`.
+# `vite build` also loaded src/lib.cjs; the dev server resolved nothing for it. Nothing loaded src/lib.cts. A `paths` target written `a/lib/`:
+# tsc takes the index and nothing else, esbuild loaded a/lib.js (beside a/lib/index.js too) and a/lib.json.
+
+SLASH_FILES = [
+    pytest.param({"src/lib.js": EXPORT}, "src/main.js", id="only-lib.js"),
+    pytest.param({"src/lib.js": EXPORT, "src/lib/index.js": EXPORT}, "src/main.js", id="lib.js-and-index"),
+    pytest.param({"src/lib.json": "{}"}, "src/main.js", id="lib.json"),
+    pytest.param({"src/lib.json": "{}", "src/lib/index.js": EXPORT}, "src/main.js", id="lib.json-and-index"),
+    pytest.param({"src/lib.mjs": EXPORT}, "src/main.js", id="lib.mjs"),
+    pytest.param({"src/lib.mts": EXPORT}, "src/main.ts", id="lib.mts"),
+    pytest.param({"src/lib.cjs": EXPORT}, "src/main.js", id="lib.cjs"),
+    pytest.param({"src/lib.ts": EXPORT}, "src/main.ts", id="lib.ts"),
+    pytest.param({"src/lib.ts": EXPORT, "src/lib/index.ts": EXPORT}, "src/main.ts", id="lib.ts-and-index"),
+]
+
+
+@pytest.mark.parametrize("files, importer", SLASH_FILES)
+def test_a_trailing_slash_beside_the_file_of_the_directorys_name_is_unresolved_and_names_the_file(make_repo, files, importer):
+    """Vite loads the file for `./lib/`; the others take the index or resolve nothing, so no answer is theirs together."""
+    kind, why = resolve(make_repo, files, importer, "./lib/")
+    twin = next(name for name in files if name.startswith("src/lib.") )
+    assert kind == "unresolved" and twin in why, (kind, why)
+    index = next((name for name in files if name.startswith("src/lib/index.")), None)
+    assert index is None or index in why, (kind, why)
+
+
+def test_a_trailing_slash_names_the_parent_directory_the_same_way(make_repo):
+    files = {"src/lib.js": EXPORT, "src/lib/index.js": EXPORT}
+    kind, why = resolve(make_repo, files, "src/sub/main.js", "../lib/")
+    assert kind == "unresolved" and "src/lib.js" in why and "src/lib/index.js" in why, (kind, why)
+    assert resolve(make_repo, {"src/lib.js": EXPORT}, "src/sub/main.js", "../lib/")[0] == "unresolved"
+
+
+def test_a_file_nothing_adds_cts_to_is_still_missing_with_a_trailing_slash(make_repo):
+    assert resolve(make_repo, {"src/lib.cts": EXPORT}, "src/main.ts", "./lib/") == ("missing", "./lib/")
+
+
+@pytest.mark.parametrize(
+    "files, importer, spec, expected",
+    [
+        pytest.param({"src/lib/index.js": EXPORT}, "src/main.js", "./lib/", ("repo", "src/lib"), id="slash-index"),
+        pytest.param({"src/lib/index.ts": EXPORT}, "src/main.ts", "./lib/", ("repo", "src/lib"), id="slash-index-ts"),
+        pytest.param({"src/lib/index.js": EXPORT}, "src/sub/main.js", "../lib/", ("repo", "src/lib"), id="parent-slash-index"),
+        pytest.param({"src/index.js": EXPORT}, "src/main.js", ".", ("repo", "src"), id="dot"),
+        pytest.param({"src/index.js": EXPORT}, "src/main.js", "./", ("repo", "src"), id="dot-slash"),
+        pytest.param({"src/index.js": EXPORT}, "src/sub/main.js", "..", ("repo", "src"), id="dot-dot"),
+        pytest.param({"src/index.js": EXPORT}, "src/sub/main.js", "../", ("repo", "src"), id="dot-dot-slash"),
+        pytest.param({"index.js": EXPORT}, "main.js", ".", ("repo", "index"), id="dot-at-the-root"),
+        pytest.param({"index.js": EXPORT}, "main.js", "./", ("repo", "index"), id="dot-slash-at-the-root"),
+        pytest.param({"src/lib.cts": EXPORT, "src/lib/index.ts": EXPORT}, "src/main.ts", "./lib/", ("repo", "src/lib/index"), id="cts-beside-index"),
+    ],
+)
+def test_the_plain_directory_import_keeps_its_edge(make_repo, files, importer, spec, expected):
+    """Every tool loads the directory's index file: nothing of the directory's name beside it (Vite adds no .cts)."""
+    assert resolve(make_repo, files, importer, spec) == expected
+
+
+@pytest.mark.parametrize("spec, importer", [(".", "src/main.js"), ("./", "src/main.js"), ("..", "src/sub/main.js"), ("../", "src/sub/main.js")])
+def test_a_file_of_the_directorys_name_beside_the_directory_is_what_vite_loads_for_dot(make_repo, spec, importer):
+    """Vite loaded src.js (beside the directory src) for `.`, `./`, `..` and `../`, where the others take src/index.js."""
+    kind, why = resolve(make_repo, {"src.js": EXPORT, "src/index.js": EXPORT}, importer, spec)
+    assert kind == "unresolved" and "src.js" in why and "src/index.js" in why, (kind, why)
+    kind, why = resolve(make_repo, {"src.mjs": EXPORT, "src/other.js": EXPORT}, importer, spec)
+    assert kind == "unresolved" and "src.mjs" in why, (kind, why)
+
+
+def test_a_slash_import_of_a_directory_in_node_modules_is_still_a_package(make_repo):
+    repo = make_repo({"node_modules/pkg.js": EXPORT, "node_modules/pkg/index.js": EXPORT, "src/main.js": ""})
+    assert modules_of(repo).resolve("../node_modules/pkg/", "src/main.js") == ("package", "../node_modules/pkg/")
+
+
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        pytest.param({"a/lib.js": EXPORT}, "unresolved", id="only-lib.js"),
+        pytest.param({"a/lib.js": EXPORT, "a/lib/index.js": EXPORT}, "unresolved", id="lib.js-and-index"),
+        pytest.param({"a/lib/index.js": EXPORT}, ("repo", "a/lib"), id="only-index"),
+    ],
+)
+def test_a_paths_target_written_with_a_trailing_slash_is_the_directory_to_tsc_and_the_file_first_to_esbuild(make_repo, files, expected):
+    result = resolve(make_repo, {**files, "main.js": ""}, "main.js", "@/x", "paths-slash-js")
+    assert result == expected if isinstance(expected, tuple) else result[0] == expected and "a/lib.js" in result[1], result
+
+
+def test_a_paths_target_with_a_slash_beside_json_is_unresolved_and_without_a_file_keeps_its_edge(make_repo):
+    kind, why = resolve(make_repo, {"a/lib.json": "{}", "main.js": ""}, "main.js", "@/y/lib", "paths-slash-js")
+    assert kind == "unresolved" and "a/lib.json" in why, (kind, why)
+
+
+def test_a_file_that_appears_beside_a_directory_written_with_a_slash_is_not_served_from_a_stale_cache(make_repo, tmp_path_factory):
+    repo = make_repo({"src/lib/index.js": EXPORT, "src/main.js": "import { f } from './lib/';\nf();\n"})
+    cache = tmp_path_factory.mktemp("cache")
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+    (repo / "src" / "lib.json").write_text("{}")  # the walk reads no JSON: only the probe record sees it
+    graph, hit = load(repo, cache)
+    assert not hit and graph.edges == [] and any("src/lib.json" in u.reason for u in graph.unresolved)
+    (repo / "src" / "lib.json").unlink()
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+
+
+def test_a_file_beside_the_directory_a_dot_names_is_not_served_from_a_stale_cache(make_repo, tmp_path_factory):
+    repo = make_repo({"src/index.js": EXPORT, "src/main.js": "import { f } from '.';\nf();\n"})
+    cache = tmp_path_factory.mktemp("cache")
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+    (repo / "src.json").write_text("{}")  # beside the directory src, outside it
+    graph, hit = load(repo, cache)
+    assert not hit and graph.edges == [] and any("src.json" in u.reason for u in graph.unresolved)
+    (repo / "src.json").unlink()
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+
+
+def test_a_target_slash_file_that_appears_is_not_served_from_a_stale_cache(make_repo, tmp_path_factory):
+    repo = make_repo({**CONFIGS["paths-slash-js"], "a/lib/index.js": EXPORT, "main.js": "import { f } from '@/x';\nf();\n"})
+    cache = tmp_path_factory.mktemp("cache")
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+    (repo / "a" / "lib.json").write_text("{}")
+    graph, hit = load(repo, cache)
+    assert not hit and graph.edges == [] and any("a/lib.json" in u.reason for u in graph.unresolved)
+    (repo / "a" / "lib.json").unlink()
+    graph, hit = load(repo, cache)
+    assert not hit and len(graph.edges) == 1
+
+
 # ---- the table: specifier shape x tool -> what the tool really loaded, and ripple's answer
 #
 # Recorded by running the four tools on each little repo (see the docstring for versions). A cell is what the tool did:
@@ -443,7 +578,7 @@ TABLE = [
     ('js-installed-package-svg', {'node_modules/pkg/logo.svg': 'data'}, 'src/main.js', 'pkg/logo.svg', None, ('n/a', 'none', 'n/a', 'none'), 'package'),
     ('mjs-alone', {'src/lib.mjs': 'js'}, 'src/main.js', './lib', None, ('none', 'none', 'code:src/lib.mjs', 'none'), 'unresolved'),
     ('mjs-alone-bare', {'src/lib.mjs': 'js'}, 'src/main.js', 'lib', 'jsbase', ('n/a', 'none', 'n/a', 'none'), 'unresolved'),
-    ('mjs-alone-slash', {'src/lib.mjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.mjs', 'none'), 'missing'),
+    ('mjs-alone-slash', {'src/lib.mjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.mjs', 'none'), 'unresolved'),
     ('mjs-beside-js', {'src/lib.mjs': 'js', 'src/lib.js': 'js'}, 'src/main.js', './lib', None, ('code:src/lib.js', 'code:src/lib.js', 'code:src/lib.mjs', 'code:src/lib.js'), 'unresolved'),
     ('mjs-index-alone', {'src/lib/index.mjs': 'js'}, 'src/main.js', './lib', None, ('none', 'none', 'code:src/lib/index.mjs', 'none'), 'unresolved'),
     ('mjs-index-beside-index.js', {'src/lib/index.mjs': 'js', 'src/lib/index.js': 'js'}, 'src/main.js', './lib', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.mjs', 'code:src/lib/index.js'), 'unresolved'),
@@ -456,7 +591,7 @@ TABLE = [
     ('mjs-beside-node', {'src/lib.mjs': 'js', 'src/lib.node': 'data'}, 'src/main.js', './lib', None, ('run:src/lib.node', 'none', 'code:src/lib.mjs', 'none'), 'unresolved'),
     ('cjs-alone', {'src/lib.cjs': 'js'}, 'src/main.js', './lib', None, ('none', 'none', 'code:src/lib.cjs', 'none'), 'unresolved'),
     ('cjs-alone-bare', {'src/lib.cjs': 'js'}, 'src/main.js', 'lib', 'jsbase', ('n/a', 'none', 'n/a', 'none'), 'unresolved'),
-    ('cjs-alone-slash', {'src/lib.cjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.cjs', 'none'), 'missing'),
+    ('cjs-alone-slash', {'src/lib.cjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.cjs', 'none'), 'unresolved'),
     ('cjs-beside-js', {'src/lib.cjs': 'js', 'src/lib.js': 'js'}, 'src/main.js', './lib', None, ('code:src/lib.js', 'code:src/lib.js', 'code:src/lib.js', 'code:src/lib.js'), 'repo:src/lib'),
     ('cjs-index-alone', {'src/lib/index.cjs': 'js'}, 'src/main.js', './lib', None, ('none', 'none', 'code:src/lib/index.cjs', 'none'), 'unresolved'),
     ('cjs-index-beside-index.js', {'src/lib/index.cjs': 'js', 'src/lib/index.js': 'js'}, 'src/main.js', './lib', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js'), 'repo:src/lib'),
@@ -469,7 +604,7 @@ TABLE = [
     ('cjs-beside-node', {'src/lib.cjs': 'js', 'src/lib.node': 'data'}, 'src/main.js', './lib', None, ('run:src/lib.node', 'none', 'code:src/lib.cjs', 'none'), 'unresolved'),
     ('mts-alone', {'src/lib.mts': 'js'}, 'src/main.ts', './lib', None, ('n/a', 'none', 'code:src/lib.mts', 'none'), 'unresolved'),
     ('mts-alone-bare', {'src/lib.mts': 'js'}, 'src/main.ts', 'lib', 'tsbase', ('n/a', 'none', 'n/a', 'none'), 'unresolved'),
-    ('mts-alone-slash', {'src/lib.mts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'none', 'code:src/lib.mts', 'none'), 'missing'),
+    ('mts-alone-slash', {'src/lib.mts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'none', 'code:src/lib.mts', 'none'), 'unresolved'),
     ('mts-beside-ts', {'src/lib.mts': 'js', 'src/lib.ts': 'js'}, 'src/main.ts', './lib', None, ('n/a', 'code:src/lib.ts', 'code:src/lib.mts', 'code:src/lib.ts'), 'unresolved'),
     ('mts-index-alone', {'src/lib/index.mts': 'js'}, 'src/main.ts', './lib', None, ('n/a', 'none', 'code:src/lib/index.mts', 'none'), 'unresolved'),
     ('mts-index-beside-index.ts', {'src/lib/index.mts': 'js', 'src/lib/index.ts': 'js'}, 'src/main.ts', './lib', None, ('n/a', 'code:src/lib/index.ts', 'code:src/lib/index.mts', 'code:src/lib/index.ts'), 'unresolved'),
@@ -528,15 +663,43 @@ TABLE = [
     ('paths-upper-json-then-js', {'a/x.JSON': 'data', 'b/x.js': 'js'}, 'main.js', '@/x', 'paths-upper-js', ('n/a', 'none', 'n/a', 'code:b/x.js'), 'unresolved'),
     ('paths-json-beside-json-js', {'a/x.json': 'json', 'a/x.json.js': 'js', 'b/x.js': 'js'}, 'main.js', '@/x', 'paths-exact-js', ('n/a', 'data:a/x.json', 'n/a', 'data:a/x.json'), 'package'),
     ('paths-json-dir-named-json', {'a/x.json/index.js': 'js', 'b/x.js': 'js'}, 'main.js', '@/x', 'paths-exact-js', ('n/a', 'code:a/x.json/index.js', 'n/a', 'code:a/x.json/index.js'), 'repo:a/x.json'),
+    ('slash-only-lib.js', {'src/lib.js': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.js', 'none'), 'unresolved'),
+    ('slash-lib.js+index', {'src/lib.js': 'js', 'src/lib/index.js': 'js'}, 'src/main.js', './lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib.js', 'code:src/lib/index.js'), 'unresolved'),
+    ('slash-lib.json', {'src/lib.json': 'json'}, 'src/main.js', './lib/', None, ('none', 'none', 'data:src/lib.json', 'none'), 'unresolved'),
+    ('slash-lib.json+index', {'src/lib.json': 'json', 'src/lib/index.js': 'js'}, 'src/main.js', './lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'data:src/lib.json', 'code:src/lib/index.js'), 'unresolved'),
+    ('slash-lib.mjs', {'src/lib.mjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.mjs', 'none'), 'unresolved'),
+    ('slash-lib.mts', {'src/lib.mts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'none', 'code:src/lib.mts', 'none'), 'unresolved'),
+    ('slash-lib.cjs', {'src/lib.cjs': 'js'}, 'src/main.js', './lib/', None, ('none', 'none', 'code:src/lib.cjs', 'none'), 'unresolved'),
+    ('slash-lib.cts', {'src/lib.cts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'none', 'none', 'none'), 'missing'),
+    ('slash-only-index', {'src/lib/index.js': 'js'}, 'src/main.js', './lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js'), 'repo:src/lib'),
+    ('slash-lib.ts', {'src/lib.ts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'none', 'code:src/lib.ts', 'none'), 'unresolved'),
+    ('slash-lib.ts+index.ts', {'src/lib.ts': 'js', 'src/lib/index.ts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'code:src/lib/index.ts', 'code:src/lib.ts', 'code:src/lib/index.ts'), 'unresolved'),
+    ('slash-only-index.ts', {'src/lib/index.ts': 'js'}, 'src/main.ts', './lib/', None, ('n/a', 'code:src/lib/index.ts', 'code:src/lib/index.ts', 'code:src/lib/index.ts'), 'repo:src/lib'),
+    ('slash-lib.cjs+index', {'src/lib.cjs': 'js', 'src/lib/index.js': 'js'}, 'src/main.js', './lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js'), 'unresolved'),
+    ('parent-slash-only-lib.js', {'src/lib.js': 'js'}, 'src/sub/main.js', '../lib/', None, ('none', 'none', 'code:src/lib.js', 'none'), 'unresolved'),
+    ('parent-slash-lib.js+index', {'src/lib.js': 'js', 'src/lib/index.js': 'js'}, 'src/sub/main.js', '../lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib.js', 'code:src/lib/index.js'), 'unresolved'),
+    ('parent-slash-only-index', {'src/lib/index.js': 'js'}, 'src/sub/main.js', '../lib/', None, ('code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js', 'code:src/lib/index.js'), 'repo:src/lib'),
+    ('dot-index', {'src/index.js': 'js'}, 'src/main.js', '.', None, ('code:src/index.js', 'code:src/index.js', 'code:src/index.js', 'code:src/index.js'), 'repo:src'),
+    ('dot-no-index', {'src/other.js': 'js'}, 'src/main.js', '.', None, ('none', 'none', 'none', 'none'), 'unresolved'),
+    ('dot-file-of-the-directory-name-and-index', {'src.js': 'js', 'src/index.js': 'js'}, 'src/main.js', '.', None, ('code:src/index.js', 'code:src/index.js', 'code:src.js', 'code:src/index.js'), 'unresolved'),
+    ('dotslash-index', {'src/index.js': 'js'}, 'src/main.js', './', None, ('code:src/index.js', 'code:src/index.js', 'code:src/index.js', 'code:src/index.js'), 'repo:src'),
+    ('dotslash-no-index', {'src/other.js': 'js'}, 'src/main.js', './', None, ('none', 'none', 'none', 'none'), 'unresolved'),
+    ('dotslash-file-of-the-directory-name-and-index', {'src.js': 'js', 'src/index.js': 'js'}, 'src/main.js', './', None, ('code:src/index.js', 'code:src/index.js', 'code:src.js', 'code:src/index.js'), 'unresolved'),
+    ('dotdot-index', {'src/index.js': 'js'}, 'src/sub/main.js', '..', None, ('code:src/index.js', 'code:src/index.js', 'code:src/index.js', 'code:src/index.js'), 'repo:src'),
+    ('dotdot-no-index', {'src/other.js': 'js'}, 'src/sub/main.js', '..', None, ('none', 'none', 'none', 'none'), 'unresolved'),
+    ('dotdot-file-of-the-directory-name-and-index', {'src.js': 'js', 'src/index.js': 'js'}, 'src/sub/main.js', '..', None, ('code:src/index.js', 'code:src/index.js', 'code:src.js', 'code:src/index.js'), 'unresolved'),
+    ('dotdotslash-index', {'src/index.js': 'js'}, 'src/sub/main.js', '../', None, ('code:src/index.js', 'code:src/index.js', 'code:src/index.js', 'code:src/index.js'), 'repo:src'),
+    ('dotdotslash-no-index', {'src/other.js': 'js'}, 'src/sub/main.js', '../', None, ('none', 'none', 'none', 'none'), 'unresolved'),
+    ('dotdotslash-file-of-the-directory-name-and-index', {'src.js': 'js', 'src/index.js': 'js'}, 'src/sub/main.js', '../', None, ('code:src/index.js', 'code:src/index.js', 'code:src.js', 'code:src/index.js'), 'unresolved'),
+    ('dotdot-mjs-of-the-directory-name-no-index', {'src.mjs': 'js', 'src/other.js': 'js'}, 'src/sub/main.js', '..', None, ('none', 'none', 'code:src.mjs', 'none'), 'unresolved'),
+    ('paths-slash-target-only-lib.js', {'a/lib.js': 'js'}, 'main.js', '@/x', 'paths-slash-js', ('n/a', 'code:a/lib.js', 'n/a', 'none'), 'unresolved'),
+    ('paths-slash-target-lib.js+index', {'a/lib.js': 'js', 'a/lib/index.js': 'js'}, 'main.js', '@/x', 'paths-slash-js', ('n/a', 'code:a/lib.js', 'n/a', 'code:a/lib/index.js'), 'unresolved'),
+    ('paths-slash-target-only-index', {'a/lib/index.js': 'js'}, 'main.js', '@/x', 'paths-slash-js', ('n/a', 'code:a/lib/index.js', 'n/a', 'code:a/lib/index.js'), 'repo:a/lib'),
+    ('paths-slash-target-lib.json', {'a/lib.json': 'json'}, 'main.js', '@/y/lib', 'paths-slash-js', ('n/a', 'data:a/lib.json', 'n/a', 'none'), 'unresolved'),
 ]
 
 # The rows whose answer a tool contradicts and this change leaves alone (strict xfail: the day one is fixed the mark must go).
 KNOWN_WRONG = {
-    "mjs-alone-slash": "KNOWN-WRONG: `./lib/` with a trailing slash: Vite loads the file src/lib.mjs for it (esbuild, tsc and Node's require resolve "
-    "nothing), so `missing` is false. The same holds for lib.js, lib.jsx, lib.ts and lib.json, and beside lib/index.js Vite loads the file where "
-    "ripple draws the edge to the index. test_js_resolver_twins.py pins the trailing-slash answers, so they stay",
-    "mts-alone-slash": "KNOWN-WRONG: the trailing-slash shape of mjs-alone-slash",
-    "cjs-alone-slash": "KNOWN-WRONG: the trailing-slash shape of mjs-alone-slash",
     "ts-importer-ts-beside-js": "KNOWN-WRONG: Vite's order tries .js before .ts and loaded src/lib.js, tsc and esbuild loaded src/lib.ts; ripple takes the "
     ".js beside a .ts for the build output of it, which tests/test_js_modules.py pins for a joint map",
 }

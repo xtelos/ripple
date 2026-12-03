@@ -92,11 +92,13 @@ def test_the_same_import_without_the_json_file_is_still_an_edge(make_repo, confi
 
 
 @pytest.mark.parametrize("config, importer, library, spec, profile", [case for case in DIRECTORY_AND_TWIN if case.id.endswith("relative")])
-def test_a_trailing_slash_names_the_directory_whatever_json_file_is_beside_it(make_repo, config, importer, library, spec, profile):
-    """Node, esbuild and tsc all take src/lib/index.js for `./lib/`: the JSON file is no rival to a directory written as one. (A bare
-    name with a trailing slash is another answer, since esbuild bundles the file: see test_js_resolver_answers.py.)"""
+def test_a_trailing_slash_names_the_directory_to_all_but_vite_which_loads_the_json_file_beside_it(make_repo, config, importer, library, spec, profile):
+    """Node's require, esbuild and tsc take src/lib/index.js (or .ts) for `./lib/`, and Vite (its dev resolve and `vite build`) loads src/lib.json
+    (run in wave 4, see test_js_resolver_exts.py: this pinned the edge to the index, which Vite does not take). So it is unresolved, with both
+    files named. (A bare name with a trailing slash is another answer, since esbuild bundles the file: see test_js_resolver_answers.py.)"""
     repo = make_repo({**config, library: EXPORT, "src/lib.json": "{}", importer: ""})
-    assert modules_of(repo, profile).resolve(spec + "/", importer) == ("repo", "src/lib")
+    kind, why = modules_of(repo, profile).resolve(spec + "/", importer)
+    assert kind == "unresolved" and "src/lib.json" in why and library in why, (kind, why)
 
 
 @pytest.mark.parametrize("code", ["b/x.js", "b/x/index.js"])
@@ -155,10 +157,12 @@ def test_a_data_file_beside_a_module_file_node_does_not_add_an_extension_for_is_
     assert modules_of(repo).resolve("./lib", "src/main.js") == ("package", "./lib")
 
 
-def test_a_path_with_a_trailing_slash_does_not_name_the_data_file(make_repo):
-    """`./data/` is the directory, which is not there: Node throws, and nothing is proven to be a file."""
+def test_a_path_with_a_trailing_slash_is_not_missing_where_vite_loads_the_data_file(make_repo):
+    """`./data/` is the directory, which is not there: Node's require, esbuild and tsc resolve nothing, but Vite (dev and build) loads src/data.json
+    (this pinned `missing`, which is false for Vite). One tool loads it, so it is unresolved and names the file."""
     repo = make_repo({"src/data.json": "{}", "src/main.js": ""})
-    assert modules_of(repo).resolve("./data/", "src/main.js") == ("missing", "./data/")
+    kind, why = modules_of(repo).resolve("./data/", "src/main.js")
+    assert kind == "unresolved" and "src/data.json" in why, (kind, why)
 
 
 def test_a_path_that_names_nothing_is_still_missing_beside_other_json_files(make_repo):
