@@ -1,0 +1,14 @@
+{
+ "request": [
+  "com.acme.AllTest.a"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  }
+ ],
+ "fw": "testng",
+ "case": "class_level_test",
+ "gradle": "9"
+}

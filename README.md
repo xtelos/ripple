@@ -1604,7 +1604,7 @@ A `Test` task is judged whatever its name: one that the run schedules (a `test` 
 Android's is) has its tests counted, and a failing one is a failure; the "no `test` task" note is not made for a directory such a
 task reads. Ids into such a project are refused (ripple resolves them against the project's `test` task).
 Costs: a `test` task left out of the graph is a problem, and so is a run in which no test ran anywhere (every task disabled or every
-test skipped); a retry plugin that reports more tests than Gradle counts makes the record disagree with its totals. The
+test skipped). The
 build under test is arbitrary code ripple runs, and it can append to the record: nothing here defends against a build that means to
 forge a pass (the first record of a task wins, which only guards against a build that is merely wrong). Supported Gradle: 8.10 and
 newer, measured on 8.10.2 and 9.9.1 with JDK 21 (the exit shapes, the assumption shapes and a real suite give the same verdicts on
@@ -1619,11 +1619,50 @@ executed task with no test. A failure of ripple's own init script is
 reported as that, with Gradle's text. JUnit 4 runs through the same listener and was run on both Gradles from a local Maven repository (green, a failure, an exit, `@Ignore`,
 a `Parameterized` class and method, and JUnit 4 tests under `useJUnitPlatform()` with no vintage engine, which is not a pass). A
 method asked for by id is passed to Gradle as `Class.method` and `Class.method[*]`, because JUnit 4 names a `Parameterized`
-invocation `method[1]` and Gradle's `--tests Class.method` does not match it. TestNG, Kotlin and Spock were not run (no jars offline). The live tests
+invocation `method[1]` and Gradle's `--tests Class.method` does not match it. The live tests
 (`tests/test_check_gradle_live.py` on Gradle 9.9.1, `tests/test_check_gradle_live8.py` on Gradle 8.10.2, and
 `tests/test_check_gradle_live_junit4.py` on both: 98 tests) need a JDK, the two Gradles, a Gradle user home for
 each that has JUnit 5.11.3, and a Maven repository with JUnit 4.13.2 and hamcrest-core 1.3. Without them they skip, with the
 reason; `RIPPLE_REQUIRE_LIVE_GRADLE=1` turns that skip into a failure.
+
+**Frameworks and plugins.** TestNG 7.12.0, Spock 2.4-groovy-4.0 (Groovy 4.0.27), Kotlin 2.4.21 tests on JUnit 5.11.4 and the
+`org.gradle.test-retry` plugin 1.6.6 were run for real on Gradle 9.9.1 and 8.10.2 with JDK 21: a whole suite, one id, a failing test, a
+test that does not compile, skipped and ignored tests, data-driven tests (TestNG `@DataProvider`, Spock `where:`, Kotlin
+`@ParameterizedTest` and names in backticks), a setup method that throws, a class with no test, TestNG suites in XML,
+`dependsOnMethods` and groups. Both Gradles gave the same record in every case. What they changed:
+- **A retried test.** The retry plugin runs a failed test again in a test JVM of its own, and Gradle's listener reports each attempt, so a
+  test that failed and then passed was a failure to ripple while Gradle exits 0. Now it is a pass, counted in `counts.flaky` and named in a
+  note ("failed and then passed on retry (the test-retry plugin; flaky)"). A test that fails in every attempt is one failure that says how
+  many times it ran, and `failOnPassedAfterRetry` (Gradle exits 1) is not a pass. Attempts are folded only when the record proves they are
+  attempts: retries on for the task, each line in a different test JVM, no more lines than `maxRetries` + 1. Two tests that share a name in
+  one JVM are never folded.
+- **A TestNG skip.** TestNG ends a test SKIPPED for a `SkipException`, and also when its data provider throws or a method it depends on is
+  skipped, and Gradle exits 0 for all of them, so a broken data provider is `BUILD SUCCESSFUL`. Gradle 9 hands over the exception behind
+  a skip: a `SkipException` (and the skip of a method whose dependency was skipped) stays a note, any other exception is a problem that names
+  it ("the exception behind the skip is not a SkipException (RuntimeException: ... provider broke)"). Gradle 8.10.2 gives a skipped test
+  no exception, so there a TestNG skip in a task with no failing test is a problem ("ripple cannot prove that nothing failed"): the one
+  place the two Gradles differ. `@Test(enabled = false)` is not reported at all, and an empty data provider reports no test: asked for by id
+  they are refused ("no test ran"); in a whole-build run they are silent, as they are for Gradle.
+- **Narrowing.** `includeGroups`/`excludeGroups` are a note like `includeTags` (and explain a task that ran no test as tags do), and a TestNG
+  `suites` file gets a note that only the classes it names run. A task that ran no test and failed for another reason (a suite that names a
+  class that does not exist, a `dependsOnMethods` on a method the `--tests` filter left out) no longer says it "found no test". A task that
+  fails with "There were failing tests" and no failing test in the record (a Spock `where:` block with no rows, a missing class in a suite)
+  says the failure is outside any test.
+- **Messages.** Compile errors of Kotlin (`e: file.kt:10:30 ...`) and Groovy (`File.groovy: 9: ...`) are read like javac's; a Spock failure
+  is one line; a TestNG overload asked for as `sum(int,int,int)` is not refused because its names carry values (`sum[0](1, 2, 3)`); an id or path
+  of a Kotlin or Groovy test is refused with "ripple reads ids and paths in Java sources only" (the whole-build check runs those tests);
+  a Kotlin or Groovy test directory that no plugin of the build compiles is a note.
+- **A JDK newer than Gradle runs on.** Gradle 8.10.2 on JDK 25 dies in the build script with "Unsupported class file major version 69" and
+  names no JDK. `check` now puts one sentence first: "The JDK is too new for this Gradle: Gradle 8.10.2 is running on Java 25 (`Launcher
+  JVM: 25.0.5`) ... Gradle 8.10.2 runs on Java 8 to 23 ...; Java 25 needs Gradle 9.1.0 or newer". The Java versions come from
+  `JAVA_RUNS_GRADLE`, the Java Compatibility table of the Gradle manual (read 2026-12-02), and "too new" is said only for a Java version
+  that table lists from a newer Gradle; a version it does not list is stated as what Gradle printed. No other failure gets the sentence.
+
+`tests/test_check_gradle_frameworks.py` holds the tests: 105 captures of the real runs under `tests/fixtures/gradle_frameworks`
+(`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 36 live tests that
+run the captured projects on real Gradle and skip, with the missing coordinates, where the jars are not in the Gradle user home
+(`RIPPLE_TEST_GRADLE_HOME` and `RIPPLE_TEST_GRADLE8_HOME` filled by running those projects once online). CI's Gradle install does not
+hold these jars, so those 36 skip there until `ci/warm-gradle.sh` builds the four project kinds online once.
 
 The two Gradles need different JDKs. Gradle 9.9.1 needs Java 17 or later and runs on the JDK in `JAVA_HOME` (measured here on JDK
 21 and on JDK 25). Gradle 8.10.2 runs on Java 8 to 23 and dies on a newer one in the build script (`Unsupported class file major

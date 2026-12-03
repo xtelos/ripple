@@ -1,0 +1,12 @@
+{
+ "request": [],
+ "calls": [
+  {
+   "kind": "run",
+   "exit": 1
+  }
+ ],
+ "fw": "retry",
+ "case": "retry_off_by_default_filter",
+ "gradle": "9"
+}

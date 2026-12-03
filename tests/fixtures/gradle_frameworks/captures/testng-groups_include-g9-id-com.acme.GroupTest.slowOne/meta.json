@@ -1,0 +1,18 @@
+{
+ "request": [
+  "com.acme.GroupTest.slowOne"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  },
+  {
+   "kind": "run",
+   "exit": 1
+  }
+ ],
+ "fw": "testng",
+ "case": "groups_include",
+ "gradle": "9"
+}

@@ -1,0 +1,19 @@
+{"event":"init","gradle":"8.10.2"}
+{"event":"graph","gradle":"8.10.2","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main","@REPO@/build/classes/groovy/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test","@REPO@/build/classes/groovy/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":[],"classesDirs":["@REPO@/build/classes/java/test","@REPO@/build/classes/groovy/test"],"tagsIncluded":[],"tagsExcluded":[],"retries":null,"framework":"JUnitPlatformOptions","groupsIncluded":null,"groupsExcluded":null,"suites":null}]}],"includedBuilds":[]}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileGroovy","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":compileTestJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileTestGroovy","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":testClasses","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"test","task":":test","cls":"com.acme.GreenSpec","name":"adds items","result":"SUCCESS","ms":794,"assumed":false,"executor":"Gradle Test Executor 2","error":null}
+{"event":"test","task":":test","cls":"com.acme.GreenSpec","name":"second feature","result":"SUCCESS","ms":16,"assumed":false,"executor":"Gradle Test Executor 2","error":null}
+{"event":"test","task":":test","cls":"com.acme.GreenSpec","name":"third","result":"SUCCESS","ms":74,"assumed":false,"executor":"Gradle Test Executor 2","error":null}
+{"event":"suite","task":":test","name":"com.acme.GreenSpec","cls":"com.acme.GreenSpec","level":2,"result":"SUCCESS","tests":3,"ok":3,"failed":0,"skipped":0,"ms":972,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"sum","cls":"com.acme.WhereSpec","level":3,"result":"FAILURE","tests":0,"ok":0,"failed":0,"skipped":0,"ms":382,"assumed":false,"error":"Data provider has no data"}
+{"event":"suite","task":":test","name":"com.acme.WhereSpec","cls":"com.acme.WhereSpec","level":2,"result":"FAILURE","tests":0,"ok":0,"failed":0,"skipped":0,"ms":396,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 2","cls":null,"level":1,"result":"FAILURE","tests":3,"ok":3,"failed":0,"skipped":0,"ms":6767,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Run :test","cls":null,"level":0,"result":"FAILURE","tests":3,"ok":3,"failed":0,"skipped":0,"ms":11106,"assumed":false,"error":null}
+{"event":"task","path":":test","test":true,"executed":true,"skipMessage":null,"failure":"Execution failed for task ':test'. <- There were failing tests. See the report at: file://@REPO@/build/reports/tests/test/index.html"}

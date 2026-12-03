@@ -1,0 +1,12 @@
+{
+ "request": [],
+ "calls": [
+  {
+   "kind": "run",
+   "exit": 0
+  }
+ ],
+ "fw": "spock",
+ "case": "where_table",
+ "gradle": "9"
+}

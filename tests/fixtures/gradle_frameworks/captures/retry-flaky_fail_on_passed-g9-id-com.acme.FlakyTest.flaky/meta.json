@@ -1,0 +1,18 @@
+{
+ "request": [
+  "com.acme.FlakyTest.flaky"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  },
+  {
+   "kind": "run",
+   "exit": 1
+  }
+ ],
+ "fw": "retry",
+ "case": "flaky_fail_on_passed",
+ "gradle": "9"
+}

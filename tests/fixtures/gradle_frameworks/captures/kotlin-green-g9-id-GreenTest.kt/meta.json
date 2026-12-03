@@ -1,0 +1,14 @@
+{
+ "request": [
+  "src/test/kotlin/com/acme/GreenTest.kt"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  }
+ ],
+ "fw": "kotlin",
+ "case": "green",
+ "gradle": "9"
+}

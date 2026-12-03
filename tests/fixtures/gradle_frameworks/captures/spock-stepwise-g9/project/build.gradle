@@ -1,0 +1,8 @@
+plugins { id 'groovy' }
+repositories { mavenCentral() }
+dependencies {
+  implementation 'org.apache.groovy:groovy:4.0.27'
+  testImplementation 'org.spockframework:spock-core:2.4-groovy-4.0'
+  testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+test { useJUnitPlatform() }

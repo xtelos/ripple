@@ -71,8 +71,33 @@ SUPPORTED GRADLE: 8.10 and newer. Measured with real runs on 8.10.2 and 9.9.1 (J
 suites of a real project give the same record on both, except that Gradle 8 has no `TestResult.assumptionFailure`, so a skip is
 never known to be an assumption there (and on 8.10.2 no ordinary shape needed it: their suites end SUCCESS). `gradle --version` is
 asked first, and an older Gradle is refused with the version found and the oldest supported, before anything runs. Not measured and
-so not claimed: Gradle older than 8.10, and Kotlin, Groovy and Spock tests and TestNG (the same listener sees them). JUnit 4 was run
-on both (tests/test_check_gradle_live_junit4.py).
+so not claimed: Gradle older than 8.10. JUnit 4 was run on both (tests/test_check_gradle_live_junit4.py).
+
+FRAMEWORKS AND PLUGINS, run for real on both Gradles with JDK 21 (tests/test_check_gradle_frameworks.py; the captures under
+tests/fixtures/gradle_frameworks hold what Gradle did): TestNG 7.12.0, Spock 2.4-groovy-4.0 on Groovy 4.0.27, Kotlin 2.4.21 with JUnit
+5.11.4, org.gradle.test-retry 1.6.6. The listener sees all of them, and the two Gradles give the same record. What each needed:
+- test-retry. The plugin runs the tests that failed again, each round in a test JVM of its own, and the listener reports every attempt:
+  a test that fails and then passes is a FAILURE line and a SUCCESS line, and Gradle exits 0. `settle` folds attempts of one test into its
+  last, only where the record proves they are attempts (the task's `retry.maxRetries` is above 0, every line names a different JVM, no more
+  lines than maxRetries + 1). A flaky pass is a pass, counted in `counts["flaky"]` and named in a note; a test that fails in every attempt
+  is one failure with its attempt count; `failOnPassedAfterRetry` (Gradle exits 1) is not a pass.
+- TestNG. TestNG skips a test for a SkipException and also when a data provider throws or a method it depends on is skipped, and Gradle
+  reports all of them as SKIPPED with no error and exits 0 (a `BUILD SUCCESSFUL` over a broken data provider). Gradle 9 hands the exception
+  over as `assumptionFailure`, which the init script records for a skip (`skipClass`, `skipMessage`): a `org.testng.SkipException` (the test
+  said so) and the skip of a method whose dependency was skipped are notes, any other exception is a problem that names it. Gradle 8.10.2
+  gives a skip no exception, so there every TestNG skip with no failure in the task is a problem: ripple cannot prove that nothing failed.
+  `@Test(enabled = false)` and an empty data provider are not reported at all. A data-driven test is named `sum[0](1, 2, 3)`, the
+  arguments in the parentheses, so a TestNG test's overload is never read from its name. `useTestNG { includeGroups ... }` is a narrowing
+  like includeTags (a note, and it explains zero tests as tags do), and `suites '...xml'` is a note that only what the suite names runs.
+- Spock and Kotlin need nothing of their own. Their compile errors are read from the compiler's lines (`e: file.kt:10:30`, `File.groovy: 9:`),
+  and a Kotlin or Groovy test directory whose classes the `test` task never reads (no Kotlin or Groovy plugin) is a note, like the other
+  test files Gradle never runs. Ids are resolved in Java sources only: an id or path of a Kotlin or Groovy test is refused, saying so.
+
+A JDK NEWER THAN THE GRADLE RUNS ON ends the build in the build script ("Unsupported class file major version 69": Gradle 8.10.2 on JDK 25,
+which is how the first CI run of the live Gradle tests died). `jdk_too_new` turns that into a sentence that names the JDK Gradle printed
+(`Launcher JVM`) and the Java versions the Gradle runs on, from `JAVA_RUNS_GRADLE` (the Java Compatibility table of docs.gradle.org). The
+sentence says "too new" only when the table lists that Java version from a newer Gradle, and names the JDK only when the launcher and the
+build JVM are the same one; a Java version the table does not list is stated as what Gradle printed, with no claim. No other failure gets it.
 """
 
 from __future__ import annotations
@@ -84,7 +109,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import java_check as jc
@@ -125,6 +150,13 @@ if (gradle.parent == null) {
         n
     }
     emit([event: 'init', gradle: gradle.gradleVersion])
+    // the test JVM a test ran in ("Gradle Test Executor 2"): the child of the run's root suite on the path up from the test. A retry
+    // round of the test-retry plugin runs in a JVM of its own, which is what tells a retried test from two tests with one name.
+    def executorOf = { TestDescriptor d ->
+        def up = d
+        while (up != null && up.parent != null && up.parent.parent != null) { up = up.parent }
+        (up != null && up.parent != null) ? up.name : null
+    }
     // a failure of this script is a fact about the script, never about the tests: it is written down, not thrown
     def guard = { Closure c ->
         try { c() } catch (Throwable e) {
@@ -133,6 +165,10 @@ if (gradle.parent == null) {
     }
     // `TestResult.assumptionFailure` is not there before Gradle 9: absent, nothing is read as skipped by an assumption
     def assumed = { TestResult r -> safe { r.assumptionFailure != null } == true }
+    // the exception a skip carries (Gradle 9: `assumptionFailure`; TestNG gives its SkipException, or the data provider's exception, there).
+    // Gradle hands a class it cannot serialize over as a PlaceholderException that remembers the name.
+    def skipClass = { TestResult r -> safe { def f = r.assumptionFailure.rawFailure; f.hasProperty('exceptionClassName') ? f.exceptionClassName : f.class.name } }
+    def skipMessage = { TestResult r -> safe { r.assumptionFailure.rawFailure.message?.take(300) } }
 
     gradle.allprojects { Project p ->
         p.tasks.withType(Test).configureEach { Test t ->
@@ -154,7 +190,9 @@ if (gradle.parent == null) {
                     guard {
                         emit([event: 'test', task: t.path, cls: d.className, name: d.name,
                               result: r.resultType.name(), ms: r.endTime - r.startTime,
-                              assumed: assumed(r),
+                              assumed: assumed(r), executor: safe { executorOf(d) },
+                              skipClass: r.resultType.name() == 'SKIPPED' ? skipClass(r) : null,
+                              skipMessage: r.resultType.name() == 'SKIPPED' ? skipMessage(r) : null,
                               error: r.exceptions ? why(r.exceptions[0]) : null])
                     }
                 }
@@ -178,7 +216,11 @@ if (gradle.parent == null) {
                  filterExcludes: safe { t.filter.excludePatterns as List },
                  commandLine: safe { t.filter.commandLineIncludePatterns as List },
                  classesDirs: safe { t.testClassesDirs.files*.path },
-                 tagsIncluded: safe { t.options.includeTags as List }, tagsExcluded: safe { t.options.excludeTags as List }]
+                 tagsIncluded: safe { t.options.includeTags as List }, tagsExcluded: safe { t.options.excludeTags as List },
+                 retries: safe { def r = t.extensions.findByName('retry'); r == null ? null : r.maxRetries.get() },
+                 framework: safe { t.options.class.simpleName },
+                 groupsIncluded: safe { t.options.includeGroups as List }, groupsExcluded: safe { t.options.excludeGroups as List },
+                 suites: safe { t.options.suiteXmlFiles*.name }]
             }
             projects << [path: p.path, dir: p.projectDir.path, sourceSets: sets, tests: tests]
         }
@@ -247,7 +289,11 @@ class TestTask:
     classes_dirs: tuple[str, ...]
     narrowing: tuple[str, ...]  # what the build sets that can keep a test from running, named
     command_line: tuple[str, ...]  # the --tests patterns Gradle applied to the task
-    tags_only: bool = False  # the narrowing is includeTags/excludeTags and nothing else: the one kind Gradle 9 accepts as why a task ran no test
+    framework: str | None = None  # the class name of Gradle's options for the task's test framework: JUnitPlatformOptions, TestNGOptions, JUnitOptions
+    by: str = "tags"  # what a tags_only narrowing is called: tags, groups, or both
+    suites: tuple[str, ...] = ()  # TestNG `suites` files: only the classes and methods they name run
+    retries: int = 0  # the test-retry plugin's maxRetries on this task: 0 when the plugin is not applied, or when the build did not say
+    tags_only: bool = False  # the narrowing is includeTags/excludeTags (or TestNG's includeGroups/excludeGroups) and nothing else: the kinds Gradle 9 accepts as why a task ran no test
 
 
 @dataclass
@@ -278,6 +324,12 @@ class Result:
     ms: int
     assumed: bool  # skipped by a failed assumption
     error: str | None
+    skip_class: str | None = None  # the exception behind a skip (`org.testng.SkipException`), Gradle 9 only
+    skip_message: str | None = None
+    executor: str | None = None  # the test JVM it ran in (`Gradle Test Executor 2`), None when the record does not say
+    attempts: int = 1  # how many times the test-retry plugin ran it (see `settle`)
+    flaky: bool = False  # it failed in an earlier attempt and passed in the last: Gradle calls that a pass
+    testng: bool = False  # run by TestNG, whose names put the ARGUMENTS of a data-driven invocation in the parentheses (`sum[0](1, 2, 3)`)
 
     @property
     def method(self) -> str:
@@ -285,8 +337,8 @@ class Result:
 
     @property
     def signature(self) -> str | None:
-        """The parameter types in the name (`int` of `discounts(int)[1]`), or None when the name has no parentheses."""
-        if "(" not in self.name or ")" not in self.name:
+        """The parameter types in the name (`int` of `discounts(int)[1]`), or None when the name has no parentheses or is TestNG's (values, not types)."""
+        if self.testng or "(" not in self.name or ")" not in self.name:
             return None
         return self.name[self.name.index("(") + 1 : self.name.rindex(")")]
 
@@ -351,6 +403,7 @@ def _task(project: str, raw: dict) -> TestTask | None:
     if not isinstance(path, str) or not isinstance(name, str):
         return None
     narrowing = []
+    kinds: set[str] = set()
     other = False
     for key, text in (
         ("include", "includes"),
@@ -359,11 +412,14 @@ def _task(project: str, raw: dict) -> TestTask | None:
         ("filterExcludes", "a test filter that excludes"),
         ("tagsIncluded", "includeTags"),
         ("tagsExcluded", "excludeTags"),
+        ("groupsIncluded", "includeGroups"),
+        ("groupsExcluded", "excludeGroups"),
     ):
         found = _strings(raw.get(key))
         if found:
             narrowing.append(f"{text} {', '.join(found[:3])}")
-            other = other or key not in ("tagsIncluded", "tagsExcluded")
+            other = other or key not in ("tagsIncluded", "tagsExcluded", "groupsIncluded", "groupsExcluded")
+            kinds.add("groups" if key.startswith("groups") else "tags")
     return TestTask(
         path,
         name,
@@ -374,7 +430,11 @@ def _task(project: str, raw: dict) -> TestTask | None:
         _strings(raw.get("classesDirs")),
         tuple(narrowing),
         _strings(raw.get("commandLine")),
-        bool(narrowing) and not other,
+        framework=raw["framework"].removesuffix("_Decorated") if isinstance(raw.get("framework"), str) else None,  # Gradle decorates its option classes
+        by=" and ".join(sorted(kinds, reverse=True)) or "tags",
+        retries=_int(raw.get("retries")),
+        suites=_strings(raw.get("suites")),
+        tags_only=bool(narrowing) and not other,
     )
 
 
@@ -448,8 +508,14 @@ def read_manifest(path: Path) -> Manifest:
             outcome = raw.get("result")
             if outcome in ("SUCCESS", "FAILURE", "SKIPPED"):
                 error = raw.get("error")
+                executor, skip_class, skip_message = raw.get("executor"), raw.get("skipClass"), raw.get("skipMessage")
                 manifest.results.append(
-                    Result(raw["task"], raw["cls"], raw["name"], outcome, _int(raw.get("ms")), raw.get("assumed") is True, error if isinstance(error, str) else None)
+                    Result(
+                        raw["task"], raw["cls"], raw["name"], outcome, _int(raw.get("ms")), raw.get("assumed") is True,
+                        error if isinstance(error, str) else None,
+                        skip_class if isinstance(skip_class, str) else None, skip_message if isinstance(skip_message, str) else None,
+                        executor if isinstance(executor, str) else None,
+                    )
                 )
             else:
                 manifest.garbled += 1
@@ -567,8 +633,29 @@ def normalize(repo: Path, tests: list[str]) -> list[str]:
             raise ValueError(f"{given!r} is not a Java test id or a path inside {repo}")
         if shim is None:
             shim = jc.Project([jc.Module("", "", _candidate_roots(repo))])
-        result.append(jc._resolve_id(repo, shim, given, parts, params))
+        try:
+            result.append(jc._resolve_id(repo, shim, given, parts, params))
+        except ValueError as error:
+            raise _java_only(repo, error, [given]) from None
     return result
+
+
+def _other_jvm_tests(repo: Path, given: list[str] | None = None) -> str | None:
+    """Which non-Java test sources the repo has or the caller named (`Kotlin`, `Groovy`), or None. Ids and paths are resolved in Java sources only."""
+    named = {"Kotlin": ".kt", "Groovy": ".groovy"}
+    found = [lang for lang, suffix in named.items() if any(g.endswith(suffix) or f"{suffix}::" in g for g in given or [])]
+    if not found:
+        directories, _cut = _test_directories(repo)
+        found = [lang for lang, folder in (("Kotlin", "kotlin"), ("Groovy", "groovy")) if any(d.endswith("/" + folder) for d in directories)]
+    return " and ".join(found) or None
+
+
+def _java_only(repo: Path, error: ValueError, given: list[str]) -> ValueError:
+    """The refusal of an id or path with, where the repo has Kotlin or Groovy tests, the plain reason: ripple finds ids in Java sources only."""
+    other = _other_jvm_tests(repo, given)
+    if other is None:
+        return error
+    return ValueError(f"{error} (this repo has {other} tests: ripple reads ids and paths in Java sources only, so a test of another language is asked for by running the whole build)")
 
 
 def _parse_wants(repo: Path, project: jc.Project, tests: list[str]) -> list[jc.Want]:
@@ -577,7 +664,10 @@ def _parse_wants(repo: Path, project: jc.Project, tests: list[str]) -> list[jc.W
     except ValueError as error:
         text = str(error).replace("no module's pom.xml is at or above it", "no project with a `test` task is at or above it")
         text = text.replace("module of the build", "project of the build with a `test` task").replace("pom holds", "build holds")
-        raise ValueError(text) from None
+        # the Maven runner's words: a class-level `@Test` (TestNG, and JUnit 5 does not allow it) is not read, which "no JUnit test" does not say
+        text = text.replace("declares no JUnit test", "declares no @Test method ripple reads (a class-level @Test, as TestNG allows, is not read)")
+        text = text.replace("it is declared but is not a JUnit test method", "it is declared but ripple does not read it as an @Test method (a class-level @Test, as TestNG allows, is not read)")
+        raise _java_only(repo, ValueError(text), tests) from None
 
 
 # ---- the plan: one Gradle run ----------------------------------------------------------------------------
@@ -643,6 +733,9 @@ def plan(paths: dict[str, str], wants: list[jc.Want]) -> Invocation:
 
 
 _COMPILE = re.compile(r"^(?:.*[/\\])?([^/\\\s]+\.java):(\d+): error: (.*)$", re.MULTILINE)
+# kotlinc: `e: file:///repo/src/test/kotlin/com/acme/BrokenTest.kt:10:30 Initializer type mismatch: ...`; groovyc: `/repo/src/test/groovy/BrokenSpec.groovy: 9: Unexpected input: ...`
+_COMPILE_KOTLIN = re.compile(r"^e: (?:file://)?(?:.*[/\\])?([^/\\\s]+\.kt):(\d+):\d+ (.*)$", re.MULTILINE)
+_COMPILE_GROOVY = re.compile(r"^(?:.*[/\\])?([^/\\\s]+\.groovy): (\d+): (.*)$", re.MULTILINE)
 _WENT_WRONG = re.compile(r"^\* What went wrong:\n((?:.+\n?)+)", re.MULTILINE)
 
 
@@ -650,6 +743,7 @@ _WENT_WRONG = re.compile(r"^\* What went wrong:\n((?:.+\n?)+)", re.MULTILINE)
 class Console:
     compile_errors: list[str]
     went_wrong: list[str]  # the first line of each `What went wrong` block, and the detail under it
+    wrong_text: str = ""  # the whole of every `What went wrong` block
 
 
 def read_console(text: str) -> Console:
@@ -659,8 +753,101 @@ def read_console(text: str) -> Console:
     for block in _WENT_WRONG.findall(text):
         detail.extend(clip(x.lstrip("> ").strip(), 200) for x in block.splitlines()[1:3] if x.strip())
     return Console(
-        compile_errors=list(dict.fromkeys(f"{f}:{n} {clip(msg, 120)}" for f, n, msg in _COMPILE.findall(text))),
+        compile_errors=list(dict.fromkeys(f"{f}:{n} {clip(msg, 120)}" for f, n, msg in (*_COMPILE.findall(text), *_COMPILE_KOTLIN.findall(text), *_COMPILE_GROOVY.findall(text)))),
         went_wrong=list(dict.fromkeys(wrong + detail)),
+        wrong_text="\n".join(_WENT_WRONG.findall(text)),
+    )
+
+
+# ---- a JDK newer than the Gradle runs on -------------------------------------------------------------------
+#
+# Gradle reads class files with a library that knows the Java versions of its own day. Started on a newer JDK it stops in the build
+# script with "Unsupported class file major version 69" (measured by CI on Gradle 8.10.2 with JDK 25: ripple's first CI run of the live
+# Gradle tests died so) and says nothing about the JDK. The sentence below names the JDK Gradle printed and the Java versions the
+# Gradle runs on, and it is built only from what Gradle printed and this table. A Java version the table does not list is unknown:
+# nothing is claimed about it.
+
+# Java major -> (first Gradle that runs on it, last Gradle that does or None for "and after"), as (major, minor). The "Support for
+# running Gradle" column of the Java Compatibility table, https://docs.gradle.org/current/userguide/compatibility.html (the manual
+# of Gradle 9.9.3, read 2026-12-02): "2.0 to 8.14.x" is ((2, 0), (8, 14)), "8.10 and after" is ((8, 10), None).
+JAVA_RUNS_GRADLE: dict[int, tuple[tuple[int, int], tuple[int, int] | None]] = {
+    8: ((2, 0), (8, 14)),
+    9: ((4, 3), (8, 14)),
+    10: ((4, 7), (8, 14)),
+    11: ((5, 0), (8, 14)),
+    12: ((5, 4), (8, 14)),
+    13: ((6, 0), (8, 14)),
+    14: ((6, 3), (8, 14)),
+    15: ((6, 7), (8, 14)),
+    16: ((7, 0), (8, 14)),
+    17: ((7, 3), None),
+    18: ((7, 5), None),
+    19: ((7, 6), None),
+    20: ((8, 3), None),
+    21: ((8, 5), None),
+    22: ((8, 8), None),
+    23: ((8, 10), None),
+    24: ((8, 14), None),
+    25: ((9, 1), None),
+    26: ((9, 4), None),
+    27: ((9, 8), None),
+}
+_CLASS_VERSION = re.compile(r"Unsupported class file major version (\d+)")
+_LAUNCHER = re.compile(r"^Launcher JVM:\s+(\d+(?:\.\d+)*)\S*", re.MULTILINE)
+_DAEMON = re.compile(r"^Daemon JVM:\s+(.*)$", re.MULTILINE)
+
+
+def _java_major(version: str) -> int | None:
+    """The Java major of a `java.version` ("25.0.5" is 25, "1.8.0_392" is 8)."""
+    parts = version.split(".")
+    if not parts[0].isdigit():
+        return None
+    first = int(parts[0])
+    if first == 1 and len(parts) > 1 and parts[1].isdigit():
+        return int(parts[1])
+    return first
+
+
+def _java_range(numbers: list[int]) -> str:
+    low, high = min(numbers), max(numbers)
+    return f"Java {low} to {high}" if numbers == list(range(low, high + 1)) else "Java " + ", ".join(str(n) for n in numbers)
+
+
+def jdk_too_new(error_text: str, version_text: str, gradle: str | None) -> str | None:
+    """A plain sentence for Gradle's "Unsupported class file major version N", or None when the text does not say that.
+
+    `error_text` is what Gradle said was wrong, `version_text` what `gradle --version` printed (its `Launcher JVM` line names the
+    JDK), `gradle` the version found there (None when unknown). Class file major version N is Java N - 44. The JDK is named only
+    when the launcher and the build JVM are the same one (`Daemon JVM: ... using current Java home`), and "too new" only when the
+    table lists the class file's Java and lists it from a Gradle newer than this one. Anything else is stated as what Gradle printed, nothing more.
+    """
+    found = _CLASS_VERSION.search(error_text)
+    if found is None or int(found.group(1)) < 45:
+        return None
+    major = int(found.group(1))
+    java = major - 44
+    launcher = _LAUNCHER.search(version_text)
+    daemon = _DAEMON.search(version_text)
+    same = launcher is not None and (daemon is None or "using current Java home" in daemon.group(1))
+    jdk = _java_major(launcher.group(1)) if launcher is not None else None
+    gv = re.match(r"(\d+)\.(\d+)", gradle or "")
+    runs = sorted(j for j, (low, high) in JAVA_RUNS_GRADLE.items() if gv and low <= (int(gv.group(1)), int(gv.group(2))) and (high is None or (int(gv.group(1)), int(gv.group(2))) <= high))
+    name = f"Gradle {gradle}" if gradle else "Gradle"
+    first = JAVA_RUNS_GRADLE.get(java)
+    newer = f"; Java {java} needs Gradle {first[0][0]}.{first[0][1]}{'.0' if first[0][0] >= 9 else ''} or newer" if first is not None and first[1] is None else ""
+    table = f"{name} runs on {_java_range(runs)} (docs.gradle.org/current/userguide/compatibility.html){newer}" if runs else ""
+    too_new = gv is not None and first is not None and (int(gv.group(1)), int(gv.group(2))) < first[0]  # the table lists this Java, from a newer Gradle
+    if same and jdk == java and too_new and runs:
+        return (
+            f"The JDK is too new for this Gradle: {name} is running on Java {java} (`Launcher JVM: {launcher.group(1)}`) and cannot read its class files "
+            f"(\"Unsupported class file major version {major}\"). {table}. Point JAVA_HOME at a JDK in that range, or use a newer Gradle."
+        )
+    if same and jdk == java:
+        return f"{name} is running on Java {java} (`Launcher JVM: {launcher.group(1)}`) and stopped on its class files (\"Unsupported class file major version {major}\")" + (f". {table}." if table else ".")
+    where = f" The JDK it was started with is Java {jdk}." if same and jdk is not None else ""
+    return (
+        f"{name} stopped on a class file built for Java {java} (\"Unsupported class file major version {major}\") that it cannot read." + where
+        + (f" {table}." if table else "")
     )
 
 
@@ -675,6 +862,8 @@ class Run:
     timed_out: bool = False
     started: bool = True
     manifest: Manifest = field(default_factory=Manifest)
+    gradle: str | None = None  # the version `gradle --version` gave
+    version_text: str = ""  # everything it printed (the JDK is named there)
 
 
 # UP-TO-DATE and FROM-CACHE cannot come out of ripple's own invocation (every Test task is made out of date and uncacheable by
@@ -718,15 +907,70 @@ def _planned(run: Run) -> list[TestTask]:
     return [t for p in run.manifest.projects for t in p.tests if t.name == "test"]
 
 
+# Gradle 9's two failures for a task that finds no test: no test class to discover, and a `--tests` filter that matched nothing
+_NONE_FOUND = re.compile(r"did not discover any tests|No tests found for given includes")
+
+# why an executed task can have found no test, by the framework Gradle says it uses (None: the record does not say, as before it was asked)
+_WHY_NONE = {
+    None: "a module with JUnit 5 tests and no `useJUnitPlatform()`, or `failOnNoDiscoveredTests = false`",
+    "JUnitPlatformOptions": "test classes that hold no test method the JUnit Platform finds (a Spock specification with no feature, a Kotlin class with no @Test), "
+    "or `failOnNoDiscoveredTests = false`",
+    "TestNGOptions": "a test class that holds no @Test method, a TestNG suite file that names no class, or `failOnNoDiscoveredTests = false`",
+}
+
+
+def _testng_skip_is_deliberate(r: Result) -> bool:
+    """A TestNG skip Gradle 9 names as a `SkipException` (the test said so), or as the skip of a method whose dependency was skipped (the dependency's own skip is judged on its own)."""
+    return r.skip_class == "org.testng.SkipException" or (r.skip_class == "java.lang.Throwable" and "depends on not successfully finished methods" in (r.skip_message or ""))
+
+
+def settle(task: TestTask, results: list[Result]) -> list[Result]:
+    """The tests of a task with the attempts of the test-retry plugin folded into one result per test: its LAST attempt.
+
+    The plugin runs the tests that failed again, up to `maxRetries` times, each round in a test JVM of its own, and Gradle's listener
+    reports every attempt: a test that failed and then passed is a FAILURE line and a SUCCESS line. Gradle itself calls that a pass
+    (exit 0), and ripple says the same, marked `flaky`. A test that fails in every attempt is one failure, with its attempt count.
+    Two lines are read as attempts of one test only when the task has the plugin with retries on, every line is in a JVM of its own
+    (the record names it), no more lines than the plugin allows, and either every earlier one failed and the last passed or failed, or
+    all of them passed (the plugin runs a whole parameterized method or class again when one of its tests failed): two tests that
+    share a name (dynamic tests) run in one JVM, and are never folded into each other.
+    """
+    if task.retries <= 0:
+        return results
+    groups: dict[tuple[str, str], list[Result]] = {}
+    for r in results:
+        groups.setdefault((r.cls, r.name), []).append(r)
+    out: list[Result] = []
+    for rows in groups.values():
+        executors = [r.executor for r in rows]
+        folded = (
+            len(rows) > 1
+            and len(rows) <= task.retries + 1
+            and None not in executors
+            and len(set(executors)) == len(rows)
+            and (
+                (all(r.outcome == "FAILURE" for r in rows[:-1]) and rows[-1].outcome in ("SUCCESS", "FAILURE"))
+                or all(r.outcome == "SUCCESS" for r in rows)  # a test the plugin ran again with the failing one (its method or class), and it passed both times
+            )
+        )
+        if folded:
+            out.append(replace(rows[-1], attempts=len(rows), flaky=rows[0].outcome == "FAILURE" and rows[-1].outcome == "SUCCESS"))
+        else:
+            out.extend(rows)
+    return out
+
+
 def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str]) -> list[Result]:
     """What the record says of one executed `Test` task: its results, after the checks that make the record believable."""
     manifest = run.manifest
     mine = [r for r in manifest.results if r.task == task.path]
+    for r in mine:
+        r.testng = task.framework == "TestNGOptions"
     root = manifest.root(task.path)
     if root is None:
         if not run.timed_out:
             problems.append(f"{task.path} has no closing record: Gradle or its test JVM ended before the task finished, so the tests recorded are not all of them")
-        return mine
+        return settle(task, mine)
     counts = (
         len(mine),
         sum(r.outcome == "SUCCESS" for r in mine),
@@ -750,18 +994,43 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
             f"{task.path}: Gradle ended {jc._plural(len(unfinished), 'suite')} SKIPPED without finishing it ({jc._names([s.name for s in unfinished])}): "
             "the test JVM stopped there (System.exit, Runtime.halt), so what ran after it never ran"
         )
+    unexplained = [r for r in mine if r.outcome == "SKIPPED" and not _testng_skip_is_deliberate(r)]
+    if task.framework == "TestNGOptions" and unexplained and not any(r.outcome == "FAILURE" for r in mine):
+        # TestNG ends a test SKIPPED for a SkipException, and also when its data provider throws or a method it depends on is skipped, and
+        # Gradle exits 0 for all of them. Gradle 9 hands the exception over (measured on 9.9.1), so a SkipException is told from the rest;
+        # Gradle 8.10.2 gives a skipped test no exception at all (error null), so there every skip is unexplained.
+        names = jc._names([f"{r.cls.rpartition(chr(46))[2]}.{r.name}" for r in unexplained])
+        known = [r for r in unexplained if r.skip_class]
+        if known:
+            what = "; ".join(dict.fromkeys(f"{r.skip_class.rpartition('.')[2]}: {clip(r.skip_message or '', 80)}" for r in known[:2]))
+            problems.append(
+                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}) and the exception behind the skip is not a SkipException ({what}): "
+                "a data provider or a method it depends on threw, so ripple cannot prove that nothing failed (see build/reports/tests)"
+            )
+        else:
+            problems.append(
+                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}): TestNG does that for a SkipException and also when a data provider "
+                "throws or a method it depends on is skipped, and Gradle's record does not say which here, so ripple cannot prove that nothing failed (see build/reports/tests)"
+            )
     if task.ignore_failures:
         notes.append(f"{task.path} has ignoreFailures set: Gradle exits 0 although a test fails")
     if task.narrowing:
         notes.append(f"{task.path} narrows its tests ({'; '.join(task.narrowing)}): the tests it leaves out did not run")
+    if task.suites:
+        notes.append(f"{task.path} runs the TestNG suite file {', '.join(task.suites[:3])}: only the classes and methods it names run, and a test class it does not name did not")
     if root.tests == 0:
         # Gradle 9 fails a task that finds no test (failOnNoDiscoveredTests); before 9, and with the opt-out, it executes and says nothing.
         # Measured on 9.9.1: only includeTags/excludeTags leave it green. An include or exclude pattern or a filter does not explain it
         # ("test sources present and no filters are applied", "No tests found"), and an exclude that removes every class makes the task
         # NO-SOURCE, never an executed task with no test: so for those the problem stands.
         asked = dict(run.invocation.tasks).get(task.path)
-        if task.tags_only:
-            notes.append(f"{task.path} executed and ran no test, and the build narrows it by tags")
+        failure = manifest.events[task.path].failure if task.path in manifest.events else None
+        if failure and not _NONE_FOUND.search(failure):
+            # the task failed for its own reason (a TestNG suite naming a missing class, `dependsOnMethods` on a method the filter left out, a
+            # test JVM that could not start): it did not "find no test", and `build failed` above says what it was
+            pass
+        elif task.tags_only:
+            notes.append(f"{task.path} executed and ran no test, and the build narrows it by {task.by}")
         elif asked:
             problems.append(
                 f"{task.path} executed and ran no test: Gradle matched no test to the `--tests` filter ({', '.join(asked[:4])}), "
@@ -769,10 +1038,10 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
             )
         else:
             problems.append(
-                f"{task.path} executed and ran no test: Gradle found none to run in it (a module with JUnit 5 tests and no `useJUnitPlatform()`, "
-                "or `failOnNoDiscoveredTests = false`), so nothing in it was checked"
+                f"{task.path} executed and ran no test: Gradle found none to run in it ({_WHY_NONE.get(task.framework, _WHY_NONE[None])}), "
+                "so nothing in it was checked"
             )
-    return mine
+    return settle(task, mine)
 
 
 def _check_tasks(run: Run, problems: list[str], notes: list[str]) -> list[Result]:
@@ -926,6 +1195,13 @@ def unrun_notes(repo: Path, manifest: Manifest) -> list[str]:
                 notes.append(
                     f"{_named(project.path)} reads its test classes from {_listed(roots)}, not from {directory}, which holds test files: they did not run"
                 )
+        elif not any(f"/classes/{language}/" in d.replace("\\", "/") + "/" for d in task.classes_dirs):
+            # src/test/kotlin or src/test/groovy beside a build that applies neither the Kotlin nor the Groovy plugin: nothing compiles the files,
+            # and the classes the `test` task reads (Gradle's own answer) hold no `classes/kotlin` or `classes/groovy` directory
+            notes.append(
+                f"{_named(project.path)} has {language.capitalize()} test files ({directory}) but its `test` task reads no {language.capitalize()} classes: "
+                "the build never compiles them, so they did not run"
+            )
     if strangers:
         strangers = list(dict.fromkeys(strangers))
         notes.append(
@@ -964,11 +1240,12 @@ def _check_want(want: jc.Want, results: list[Result], paths: dict[str, str], pro
     signatures = {r.signature for r in ran}
     if want.params is not None:
         wanted = jc._simple(want.params)
+        shown = subject if subject.endswith(f"({want.params})") else f"{subject}({want.params})"
         if None in signatures:
             if want.overloads > 1:
-                problems.append(f"{subject}({want.params}): Gradle's names carry no parameter types, so the overload cannot be told")
+                problems.append(f"{shown}: Gradle's names carry no parameter types, so the overload cannot be told")
         elif not any(jc._simple(r.signature or "") == wanted for r in ran):
-            problems.append(f"{subject}({want.params}): only other overloads ran ({', '.join(sorted(s or '' for s in signatures))})")
+            problems.append(f"{shown}: only other overloads ran ({', '.join(sorted(s or '' for s in signatures))})")
     elif want.overloads > 1 and signatures != {None}:
         shown = ", ".join(f"({s})" for s in sorted(s or "" for s in signatures))
         notes.append(f"{subject} is overloaded ({want.overloads} test methods of that name) and Gradle selects by name, so every overload that ran counts: {shown}")
@@ -1015,6 +1292,14 @@ def judge(
                 continue
         elif console.compile_errors and "compile" in path.lower():
             continue
+        if event.test and "There were failing tests" in event.failure:
+            # Gradle fails a Test task for a failure it cannot put on any test: a class that could not be set up (a TestNG suite that names a
+            # class that does not exist, a `dependsOnMethods` on a method that does not exist, a Spock `where:` block with no data row)
+            problems.append(
+                f"{path} failed with \"There were failing tests\" but Gradle's listener recorded no failing test: the failure is outside any test "
+                f"(a class that could not be set up), and only Gradle's report names it ({_reason(event.failure)})"
+            )
+            continue
         problems.append(f"build failed: task {path}: {_reason(event.failure)}")
 
     results: list[Result] = []
@@ -1024,19 +1309,33 @@ def judge(
     if run.exit_code not in (0, None) and not failing and not run.timed_out and run.started:
         tail = "; ".join(console.went_wrong[:2])
         if len(problems) == explained:
-            problems.append(f"gradle exited {run.exit_code} but its record shows no failing test" + (f": {tail}" if tail else ""))
-        elif tail and not any(x.level == 0 and x.error for x in manifest.suites) and not any(tail[:60] in p for p in problems):
+            retried = sum(r.flaky for r in results)
+            problems.append(
+                f"gradle exited {run.exit_code} but its record shows no failing test"
+                + (f" (only {jc._plural(retried, 'test')} that failed and passed on retry)" if retried else "")
+                + (f": {tail}" if tail else "")
+            )
+        elif tail and not any(x.level == 0 and x.error for x in manifest.suites) and not any(tail[:60] in p or "There were failing tests" in p for p in problems):
             problems.append(f"gradle said: {tail}")
     if run.exit_code == 0 and failing:
         notes.append("gradle exited 0 although tests failed (ignoreFailures or the like): the failures are real")
 
     for r in results:
         counts[{"SUCCESS": "passed", "FAILURE": "failed", "SKIPPED": "skipped"}[r.outcome]] += 1
+        counts["flaky"] += r.flaky
         if r.outcome == "FAILURE":
             module = next((rel for rel, p in paths.items() if task_path(p) == r.task), "")
             file = jc._file_of(repo, project, module, r.cls)
             ident = f"{file or r.cls}::{r.cls.rpartition('.')[2].replace('$', '.')}.{r.name}"
-            failures.append(clip(f"FAILED {ident}" + (f": {r.error}" if r.error else "")))
+            again = f" (failed in all {r.attempts} attempts of the test-retry plugin)" if r.attempts > 1 else ""
+            failures.append(clip(f"FAILED {ident}{again}" + (f": {' '.join(r.error.split())}" if r.error else "")))
+    retried = [r for r in results if r.flaky]
+    if retried:
+        names = jc._names([f"{r.cls.rpartition('.')[2].replace('$', '.')}.{r.name}" for r in retried])
+        notes.append(
+            f"{jc._plural(len(retried), 'test')} failed and then passed on retry (the test-retry plugin; flaky): {names}. "
+            "Gradle counts each as passed"
+        )
     counts["classes"] = len({(r.task, r.cls) for r in results})
     if manifest.graph:
         for want in invocation.wants:
@@ -1048,6 +1347,12 @@ def judge(
     if run.started and manifest.graph and not run.timed_out and ran == 0 and counts["skipped"] == 0 and len(problems) == explained:
         problems.append("no tests ran: Gradle's listener recorded no test")
 
+    if problems:
+        # only an explanation for a run that is not a pass already: Gradle's own words for it, read from where Gradle says what went wrong
+        said = console.wrong_text + "\n" + "\n".join(e.failure for e in manifest.events.values() if e.failure and not e.test)
+        hint = jdk_too_new(said, run.version_text, run.gradle)
+        if hint:
+            problems.insert(0, hint)
     problems = list(dict.fromkeys(problems))
     if counts["skipped"] and ran:
         notes.append(f"{jc._plural(counts['skipped'], 'test')} skipped or disabled, so not run")
@@ -1108,24 +1413,32 @@ def _what_happened(output: str) -> str:
     return clip("; ".join(said or lines[:1]), 300)
 
 
-def check_version(repo: Path, tool: list[str], timeout: float) -> str:
-    """Ask the Gradle that will run for its version and refuse one older than MIN_GRADLE, naming both. Returns the version text."""
+def probe_version(repo: Path, tool: list[str], timeout: float) -> tuple[str, str]:
+    """Ask the Gradle that will run for its version and refuse one older than MIN_GRADLE, naming both. Returns (the version, everything `--version` printed)."""
     outcome = run_process(list(tool) + ["--version"], repo, max(timeout, 1.0))
     found = re.search(r"^Gradle (\d+)\.(\d+)(?:\.(\d+))?\S*", outcome.stdout, re.MULTILINE)
     if outcome.timed_out or found is None:
+        why = "timed out" if outcome.timed_out else _what_happened(outcome.stdout)
+        hint = "" if outcome.timed_out else jdk_too_new(outcome.stdout, outcome.stdout, None)
         raise ValueError(
-            f"could not read the Gradle version from `{shlex.join(tool)} --version` "
-            f"({'timed out' if outcome.timed_out else _what_happened(outcome.stdout)}): ripple will not run tests with an unknown Gradle"
+            f"could not read the Gradle version from `{shlex.join(tool)} --version` ({why}): "
+            + (f"{hint} " if hint else "")
+            + "ripple will not run tests with an unknown Gradle"
         )
     if (int(found.group(1)), int(found.group(2))) < MIN_GRADLE:
         raise ValueError(
             f"Gradle {found.group(0)[7:]} is older than {MIN_GRADLE[0]}.{MIN_GRADLE[1]}, the oldest Gradle ripple has measured: "
             "pass the command that runs the tests (`--test-command`, for example `./gradlew test`)"
         )
-    return found.group(0)[7:]
+    return found.group(0)[7:], outcome.stdout
 
 
-def discover(repo: Path, tool: list[str], directory: Path, timeout: float) -> Manifest:
+def check_version(repo: Path, tool: list[str], timeout: float) -> str:
+    """The version `probe_version` read."""
+    return probe_version(repo, tool, timeout)[0]
+
+
+def discover(repo: Path, tool: list[str], directory: Path, timeout: float, gradle: str | None = None, version_text: str = "") -> Manifest:
     """Ask Gradle for the build's projects and `Test` tasks (the task graph of `help`), so a path or id can be put in a task name."""
     init, manifest = _write_init(directory, "model")
     argv = list(tool) + list(COMMON_FLAGS) + ["-I", init, "--quiet", "help"]
@@ -1134,8 +1447,10 @@ def discover(repo: Path, tool: list[str], directory: Path, timeout: float) -> Ma
     if outcome.timed_out:
         raise ValueError(f"Gradle did not finish reading the build's projects in {timeout:g}s: ripple cannot tell which project a test is in")
     if not model.graph:
-        tail = "; ".join(read_console(outcome.stdout).went_wrong[:2]) or clip(outcome.stdout.strip().splitlines()[-1] if outcome.stdout.strip() else "no output", 160)
-        raise ValueError(f"Gradle could not read the build's projects (exit {outcome.returncode}): {tail}")
+        console = read_console(outcome.stdout)
+        tail = "; ".join(console.went_wrong[:2]) or clip(outcome.stdout.strip().splitlines()[-1] if outcome.stdout.strip() else "no output", 160)
+        hint = jdk_too_new(console.wrong_text, version_text, gradle)
+        raise ValueError(f"Gradle could not read the build's projects (exit {outcome.returncode}): " + (f"{hint} Gradle said: " if hint else "") + tail)
     return model
 
 
@@ -1150,9 +1465,9 @@ def run(repo: Path, tests: list[str] | None, timeout: float) -> dict:
     with tempfile.TemporaryDirectory(prefix="ripple-gradle-") as scratch_name:
         scratch = Path(scratch_name)
         with jc.repo_lock(repo, timeout, "Gradle runs in one build/ directory"):
-            check_version(repo, tool, timeout - (time.monotonic() - started))
+            gradle, version_text = probe_version(repo, tool, timeout - (time.monotonic() - started))
             if tests:
-                model = discover(repo, tool, scratch, timeout - (time.monotonic() - started))
+                model = discover(repo, tool, scratch, timeout - (time.monotonic() - started), gradle, version_text)
                 project, paths = build_project(repo, model)
                 wants = _parse_wants(repo, project, tests)
                 invocation = plan(paths, wants)
@@ -1166,6 +1481,6 @@ def run(repo: Path, tests: list[str] | None, timeout: float) -> dict:
             outcome = run_process(invocation.argv(tool, init), repo, left)
             manifest = read_manifest(manifest_path)
             project, paths = build_project(repo, manifest)
-            result = Run(invocation, outcome.stdout, outcome.returncode, outcome.timed_out, True, manifest)
+            result = Run(invocation, outcome.stdout, outcome.returncode, outcome.timed_out, True, manifest, gradle, version_text)
             command = invocation.command(tool, init)
             return judge(repo, project, paths, result, command, time.monotonic() - started, timeout)

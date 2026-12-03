@@ -1,0 +1,9 @@
+{
+ "request": [
+  "com.acme.GreenTest"
+ ],
+ "calls": [],
+ "fw": "kotlin",
+ "case": "green",
+ "gradle": "9"
+}

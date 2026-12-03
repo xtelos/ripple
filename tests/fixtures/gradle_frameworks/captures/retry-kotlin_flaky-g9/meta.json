@@ -1,0 +1,12 @@
+{
+ "request": [],
+ "calls": [
+  {
+   "kind": "run",
+   "exit": 0
+  }
+ ],
+ "fw": "retry",
+ "case": "kotlin_flaky",
+ "gradle": "9"
+}

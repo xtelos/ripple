@@ -1,0 +1,12 @@
+{
+ "request": [],
+ "calls": [
+  {
+   "kind": "run",
+   "exit": 1
+  }
+ ],
+ "fw": "kotlin",
+ "case": "backticks",
+ "gradle": "9"
+}

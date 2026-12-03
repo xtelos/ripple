@@ -1,0 +1,15 @@
+{"event":"init","gradle":"9.9.1"}
+{"event":"graph","gradle":"9.9.1","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":["com.acme.GreenTest.a","com.acme.GreenTest.a[*]"],"classesDirs":["@REPO@/build/classes/java/test"],"tagsIncluded":null,"tagsExcluded":null,"retries":null,"framework":"TestNGOptions_Decorated","groupsIncluded":[],"groupsExcluded":[],"suites":["testng.xml"]}]}],"includedBuilds":[]}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":compileTestJava","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":testClasses","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"test","task":":test","cls":"com.acme.GreenTest","name":"a","result":"SUCCESS","ms":46,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"suite","task":":test","name":"com.acme.GreenTest","cls":"com.acme.GreenTest","level":4,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":146,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"t","cls":null,"level":3,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":252,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"s","cls":null,"level":2,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":320,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 1","cls":null,"level":1,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":2020,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Run :test","cls":null,"level":0,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":8470,"assumed":false,"error":null}
+{"event":"task","path":":test","test":true,"executed":true,"skipMessage":null,"failure":null}
