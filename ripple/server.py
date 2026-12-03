@@ -20,13 +20,17 @@ from . import __version__, queries
 from .cache import RepoIndex
 from .checker import given_command, run_check
 from .languages import RepoError, check_profile, check_repo, choices, selected_profiles, with_warnings
+from .rs_tests import RUST_LIMITS
 
 INSTRUCTIONS = """\
 ripple answers questions about the call graph of this repository, written in
 Python, TypeScript, JavaScript, Go, Rust, Java or a mix. Before changing a function, call impact on it to
 see what calls it (grouped by file) and which tests reach it; after the
-change, call check with the node_id of each of those tests (Go tests are collected too, as file_test.go::TestName;
-TypeScript, JavaScript, Rust and Java tests are not collected yet: every caller of one of their symbols is listed as code).
+change, call check with the node_id of each of those tests (Go tests are collected too, as file_test.go::TestName, and Rust
+tests as file.rs::module::name; what may reach the symbol and is not in that list is under tests_not_listed with the reason (a caller
+that looks like a test but has no id check can run; a Rust test, or code only a test binary holds, with a call ripple could not resolve
+that may be the symbol; a reached function of a test binary no listed test is known to call, with the file to run; a test that reaches, by edges, a function with such a call, naming the function). @RUST_LIMITS@ TypeScript, JavaScript and Java tests are not collected yet: every
+caller of one of their symbols is listed as code).
 A Python symbol is a full dotted path (pkg.module.Class.method), a suffix
 (Class.method) or a bare name. A TypeScript or JavaScript symbol is its file path without
 the extension, a colon and the member (src/util/math:clamp, src/cart/cart:Cart.add),
@@ -61,12 +65,15 @@ may_be_called_through_interface, impact under may_be_reached_through_interface a
 may_dispatch_to, each worded as "may", with a note that the list is never complete (a type from outside
 the repo can satisfy the interface) and that the call itself stays unresolved; kinds=implements asks for
 only these, kinds=calls leaves them out. In Rust,
-every method call x.m() is unresolved for now, and so is a call under a #[cfg], under an
+a method call x.m() is an edge only when the receiver is self or a name whose type the source writes as a
+type of the repo, and every other method call is unresolved, and so is a call under a #[cfg], under an
 attribute macro or beside a macro that may define names: read their reasons. In Java, a
 call a supertype from outside the repo could answer, an overload the written argument
 types do not settle, and a call through an interface from outside the repo that a repo
 class may implement are unresolved: read their reasons.
 """
+
+INSTRUCTIONS = INSTRUCTIONS.replace("@RUST_LIMITS@", RUST_LIMITS)
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 RUNS_CODE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -127,8 +134,9 @@ def build_server(repo: str, test_command: str | None = None, timeout: float = 30
         description=(
             "Answer 'what breaks if I change this?': every transitive caller of a symbol up to depth "
             "hops, grouped by file, with the Python tests that reach it listed separately (each with the pytest "
-            "node_id to pass to check; so are Go tests, as file_test.go::TestName, and a caller that looks like a Go test but has no id check can run "
-            "is listed under tests_not_listed with the reason; TypeScript tests are not collected, so their callers are listed as code). "
+            "node_id to pass to check; so are Go tests, as file_test.go::TestName, and Rust tests, as file.rs::module::name), "
+            "and what may reach the symbol and is not in that list is listed under tests_not_listed with the reason (a caller that looks like a Go or Rust test but has no id check can run; for Rust, a test with a call ripple could not resolve that may be the symbol, a function of a test binary no listed test is known to call, and a test that reaches a function with such a call). "
+            + RUST_LIMITS + " TypeScript tests are not collected, so their callers are listed as code. "
             "At most limit callers and limit tests are listed; truncated and omitted_callers / omitted_tests say how many more were found (decorator sites are cut too: decorations_omitted, and truncated counts them). Also lists unresolved call "
             "sites with the same name, which static analysis cannot rule out, and where a TypeScript symbol is written as a decorator (decorations, not calls), including where a caller it found is itself a decorator (decorations_of_callers: the reach continues past those sites). Follows every edge kind by default: a "
             "TypeScript component that writes <Symbol /> is affected too (it can break when the symbol changes), and a "
@@ -179,8 +187,8 @@ def build_server(repo: str, test_command: str | None = None, timeout: float = 30
             "test impact listed), added to that command to run instead of the whole suite. For Go: a directory, a "
             "_test.go file, file_test.go::TestName or file_test.go::TestName/subtest, or the symbol id impact lists for "
             "a test function (example.com/mod/pkg:TestName); each runs go test -run for exactly those tests in their "
-            "package. For Rust: a directory, a .rs file, file.rs::module::test_name or the symbol id impact lists for a "
-            "test function (src/lib:tests::name); each target gets its own cargo test with -p, --lib, --bin or --test "
+            "package. For Rust: a directory, a .rs file, file.rs::module::test_name (the id impact lists for a test; the symbol id src/lib:tests::name is taken too); "
+            "each target gets its own cargo test with -p, --lib, --bin or --test "
             "and -- --exact, so a name two packages or targets share runs only where it was asked for. "
             "For Java: a directory, a test .java file, file.java::Class.method, or the id impact lists for a "
             "test method (com.acme.shop.CartTest.addsItems()); each runs mvn test -Dtest for exactly those. A TypeScript test id (ripple's "

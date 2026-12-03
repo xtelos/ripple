@@ -44,7 +44,7 @@ Or from a terminal: `ripple index .`, then `ripple impact price_order`.
 |---|---|---|
 | `callers(symbol)` | Who calls this directly, with the file:line of each call site | yes |
 | `callees(symbol)` | What this calls, plus the calls ripple could not resolve and why | yes |
-| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go), and same-named call sites ripple could not rule out | yes |
+| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go; `file.rs::module::name` for Rust), and same-named call sites ripple could not rule out | yes |
 | `path(source, target)` | The shortest call chain from one symbol to another | yes |
 | `check(tests=None, lang=None)` | Runs the test command (default `python -m pytest -q`, using the repo's `.venv` or `venv` if present, for a repo with only Python files; `go test -json` in every module for a Go repo, see [Go](#go); `cargo test` in every top-level workspace for a Rust repo, see [Rust](#rust); `mvn test` for a Maven repo, see [Java](#java); a TypeScript-only repo, or `--lang typescript`, has no default; a repo of several languages is refused until `lang` names one, unless the server has a `--lang` or a test command), or just the given test paths (for Python, pytest node ids too; for Go, `file_test.go::TestName[/subtest]`; for Rust, a `.rs` file, a directory or `file.rs::module::test_name`; for Java, the id `impact` lists, a test `.java` file or a directory), and returns pass/fail, the summary line and the first failures, never the full log | no, it runs code |
 
@@ -1280,6 +1280,129 @@ impl of a name for a type) and the one impl of a trait with no parameters that a
 target only when its impl is for every instantiation of the type or for the one the call writes, it is visible at the call
 and it is a function. Calls that happen with no call site (`Drop`, `Display` through `format!`, `?` through `From`,
 operators) are not edges, so a trait impl's method can show no callers.
+**Rust tests in `impact`.** A Rust test that reaches the symbol is listed under `tests` as `file.rs::module::name`, the form `check` takes
+(`a/src/lib.rs::tests::adds`, `a/tests/it.rs::it_adds`; a test in a file that is a module of its target is listed under that file, and
+the module path inside the file is part of the name). An id is given only when `cargo test --workspace` (what `check` runs with no
+arguments) builds and runs that function as a test and `check` takes the id and runs exactly that one test. It is checked
+against the real toolchain (`tests/test_rs_impact_tests.py`, a workspace of fixture crates with no dependencies): every id given is a test
+`cargo test -- --list` shows, `check` on it runs one test and it passes, and with the symbol broken it fails. The rules:
+
+- The attribute is the standard `#[test]` on a free function of a module, proven the standard one (no `use`, macro of the repo or
+  prelude of the crate that may replace it), written plainly or added by a `cfg_attr` whose condition is true in a test build. `#[should_panic]` is
+  listed (it runs, and fails when the code stops panicking). `#[ignore]` is not (cargo does not run it and `check` refuses it).
+- A `#[cfg(..)]` on the function, on a module around it, on its `mod x;` line or inside the module (`#![cfg(..)]`) is evaluated for
+  `test`, `not`, `all` and `any`. One that is false in a test build means cargo does not compile the function. One about a feature, the
+  platform or `debug_assertions` is not evaluated, and the test has no id. A `cfg_attr` whose condition is not known withholds the function
+  when its payload may add `test`, `ignore`, `path`, a `cfg` or an attribute macro, and not for a lint, `no_std` or `feature`.
+- Every attribute macro that makes tests is left out, not trusted: `#[tokio::test]`, `#[rstest]`, `#[test_case]`, `#[quickcheck]`,
+  anything whose last name has `test` in it, and an attribute macro beside `#[test]` (`#[serial]`). Ripple has not run the macro, and one
+  macro keeps the name libtest shows while another writes the test under a new one (`tests/test_rs_impact_tests.py` builds both).
+  This is where the cost is on a repo that tests with tokio. A test a `macro_rules!` or `proptest!` writes is no function in any
+  file: it is not a symbol, so it is neither listed nor named (a call in it that ripple cannot read shows under
+  `possible_missed_callers`). What `impact` cannot name at all is one list, below.
+- The target must be a lib, bin or test target with no `test = false` and no `harness = false` whose `required-features` are on by default
+  (an optional dependency that `default` names is a feature that is on), or an example whose table sets `test = true` (`cargo test`
+  builds the other examples and runs none of their tests). A bench is run by `cargo test` only when its table sets `test = true`: a bare
+  `check` runs it, but `check` takes no id and no file in a bench target, so its tests have no id. A build script is never run. The
+  `main` of a target with `harness = false` (a lib, a bin or a test target, and an example or a bench with `test = true`) is the test and
+  has no name: when a question reaches it, it is named with the file to pass to `check` (a bench has none to pass).
+- A crate root with `#![no_main]` (written, or added by a `cfg_attr` true in a test build; one a `cfg_attr` may add is withheld too) has no
+  libtest `main`: cargo fails to link its test binary or runs a `main` of its own that lists no tests, so its tests have no id. In a
+  module it does nothing.
+- The package must be a member of a workspace `cargo test --workspace` runs. One an `exclude` leaves out, a workspace of its own inside another's
+  directory, and one the members list does not name are named instead (`check` runs them only when asked for them).
+- A function the crate compiles twice has no id: the same file is a module of two targets (`src/util.rs` under both `lib.rs` and
+  `main.rs`, `tests/common/mod.rs` under two test files, a file that is a test target and a module of another) or of one target twice
+  (`#[path]`). `check` asks each target for the test and runs it in each, so one id would run two tests.
+- A signature rustc refuses (parameters, generics, `async`, `unsafe`) fails the test build of that crate, so no test of it has an id.
+  A `#[test]` on a method fails every build of its crate, and so of every crate that depends on it. A return type ripple cannot read as a
+  `Termination` (nothing, `()`, `!`, a path ending in `Result`, `ExitCode`) is left out for that function alone. A `#[test]` inside another
+  function's body is not collected by rustc and is named.
+- A path `check` cannot take (`::` in it, a name that starts with `-` or `@`), and a file that is not in the directory of its package.
+
+What has no id is said, never dropped: `tests_not_listed` holds each caller that looks like a test, with the reason, and it stays among the
+callers too (the CLI prints it). A test function that has an id is no longer a caller to update. On the corpora (index only, nothing
+built): rs-bat lists 406 tests and withholds 122 (87 under a cfg ripple does not evaluate, 30 under an attribute macro, 3 `#[ignore]`, 2
+`cfg_attr`), rs-fd 155 and 33 (30 cfg, 3 macro), rs-mini-redis 1 and 14 (all `#[tokio::test]`), rs-ripgrep 503 and 74 (37 `#[bench]`, 36
+cfg, 1 `#[ignore]`), rs-serde 402 and 9 (8 cfg, 1 macro). Every id of the five goes through `check`'s own reading of the sources as exactly one
+test target (1467 of 1467); nothing was built.
+
+Where no edge proves that a test reaches the symbol, `tests_not_listed` also names what may, with the reason:
+
+- a test (one with an id, or withheld), or a function that only a test binary holds, with a call ripple could not resolve whose last name is
+  the symbol's or a reached caller's (`wrapper()` under `#[serial]`, a call in the arguments of a macro of the file): the entry gives the call
+  site, why ripple could not resolve it and, for a test, its id or why it has none. A call is left out only where the call itself proves it is no
+  function of the repo: the value of an expression (`fs[0]()`, `(self.f)()`, `f()()`), a const or a static, a method call against a function,
+  and a bare name against an associated function (`Type::name` and `Self::name` are not bare). A name that a `let`, a parameter or a closure of
+  the function binds proves nothing: `let x = x();` calls the function `x` (the `let` takes effect after its own initializer, and the graph
+  holds no order of bindings), so such a call is named, and its entry says the binding may not be in effect there. `(w)()` is the call of `w`,
+  and `q.r#type()` the call of `type`. The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in
+  a crate that cannot see the symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are, how many
+  of those have no id (a bare `check` does not run some of those: an `#[ignore]`d test, a package outside the workspace) and to run every test.
+- a test (one with an id, or withheld) that reaches, by edges and up to 5 calls of the repo, a function with such a call, whatever the
+  function is (`fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`; the helper may be in another crate): the entry
+  names the helper, the call site and how many calls lead to it. A function is visited again by a route with fewer calls behind it though a
+  longer total, so a route that used its 5 calls up does not hide a test that is 3 calls from another helper. The entries are one round: the
+  name of a function with such a call does not join the names looked for. The search is also run to a fixed point (the name of each such
+  function joins, until none is new), and the tests it reaches that are neither listed nor named by the round are counted in ONE more entry:
+  "N more tests may reach the symbol through two or more calls ripple could not resolve (the first is T, through the call C at F:L): run every
+  test", with how many have no id and that a bare `check` does not run some of those; folded into the counted line of 40 when that is there. Where
+  the repeating search adds nothing there is no such entry. It is counted and not named because it names the whole suite (on rs-ripgrep 36 of 50
+  symbols, a median of 519 tests).
+- a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
+  name that ripple could not resolve (a listed test's call `x.m()` counts: it may be `Fx::m`) (a suite driven through `dyn` or a generic,
+  a table of function pointers, a macro of the file, an `.init_array` static, the program of a `harness = false` target): the entry says
+  what to run, and what it says works. The graph holds no manifest, so a test binary is read off the path and the ids: a path with a `tests`
+  directory (or a `tests.rs`), the program of a `harness = false` target (its root file, and the files in its directory, but for a program
+  rooted in `src`, whose modules lie among the library's: only its root file), an inline module that holds a test. `check FILE` runs a test
+  only where the file holds a test that has an id, so: that file is named to `check`; a file below `tests/` that holds none (a module the
+  test files declare with `mod common;`) is answered with every test (`check` with no arguments); a file in the directory of a
+  `harness = false` program (it may be that program's module, and `check` takes no module of a program) with the program's root file, or
+  with every test when several programs lie there, and a bench target with every test, since `check` takes no file in one. A helper in a file
+  of another name that only a `#[cfg(test)] mod` reaches is not named.
+
+What `impact` cannot name for Rust, once (the server's instructions, the `impact` tool text and the CLI print the same list, and
+`tests/test_rs_impact_tests.py` pins them against each other and against this section). A test that reaches the symbol through one of these is
+in no list, and cargo fails it when the symbol is broken:
+
+- doc tests: a doc test is a code block in a comment, no function in any file.
+- tests written by, or calls made inside, a `macro_rules!`: a test a macro writes is no function in any file, and a call written in the body of
+  a macro (`macro_rules! check { () => { w2() } }` and `#[test] fn t() { check!() }`, or an exported `m2b!()` that expands to `$crate::w2b()`)
+  is not read, because the graph holds no macro bodies. A call written in the arguments of an invocation is read, and named.
+- `include!`d files: no `mod` reaches the file, so no crate reads it (`graph.unread` lists it).
+- a function used as a value and called through the value (`let p = f;`, `[f as fn()]`, `.map(f)`, `const C: fn() -> i32 = f;`, a table): that
+  is neither an edge nor a call. A reached function nothing is known to call, in a test binary, has its file named (the third rule above); one a
+  listed test calls by name does not make a test that reaches it through a table named.
+- a `main` imported from another file (`use im::main;` in a `harness = false` target): the target's root holds no `main`, so no program is named.
+- implicit calls: an operator (`Add`), `Drop`, `Display` through `format!` or `to_string`, `?` through `From`, `.into()`, `.parse()`, `for` and
+  `.sum()` (`Iterator::next`), a derived `Default`, the initializer of a `LazyLock`, a `thread_local!` or another lazy static. There is no call
+  site, so no edge; a static in a file of a test binary has its file named when its function is reached and nothing calls it, one in a library does not.
+- a test that starts the crate's binary (`env!("CARGO_BIN_EXE_x")`): the binary's `main` is reached and no test calls it.
+- the search past one round: a test that reaches the symbol only through two or more calls ripple could not resolve (`a.go()` calling
+  `self.svc.process()`, a default method of a trait calling `self.base()`) is counted in one entry, not named (the second bullet above).
+- renamed imports: a call ripple could not resolve, written under a name that `use .. as ..` gave (`use super::w1 as zed;` and `zed()` in a test
+  under an attribute macro, which leaves every call of the test unresolved), is looked up by `zed`, not by `w1`: the graph keeps no `use`. A call
+  ripple resolved is not affected (`pub use w1b as w1bb;` and `w1bb()` is an edge). A test attribute imported under another name
+  (`use std::prelude::v1::test as unit;`, `#[unit]`) is no test to ripple.
+- everything here is within the depth asked (`depth`, 5 by default).
+
+Measured on 37 crates of the reviews (`f` broken by an environment variable, `cargo test --workspace`): cargo fails 196 tests and programs. 58 are
+listed under ids, 91 are named by an entry of their own, 18 through the entry that names their file, 1 through an entry that says to run every test,
+3 through the counted entry "N more tests", and 25 are in no list: 11 by implicit calls, 5 by a `macro_rules!`, 3 by a renamed import, 2 by an
+`include!`d file, 2 by an imported `main`, 1 by a function used as a value and 1 by a test that starts the crate's binary. Every command the entries
+print was run on intact code (26 of 26 pass, and each fails when `f` is broken), and every id still runs exactly one passing
+test (37 of the matrix, 17 of the `layout` crate).
+
+On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
+come from a call ripple could not resolve, in a test or in a function a test reaches, number a median of 0 to 2 (rs-ripgrep 2), a 90th
+percentile of 3 to 114 and a maximum of 14 to 135 (rs-ripgrep 114 and 135, rs-serde 21 and 73, rs-bat 9 and 81, rs-fd 10 and 15,
+rs-mini-redis 3 and 14); 18 of the 250 symbols gave more than 40 (rs-ripgrep 13, rs-bat 3, rs-serde 2), which are printed as one line that
+says to run every test; no reached function came out of the second rule on any of them. A name some `let` or parameter binds is looked up now:
+it adds 9 entries to 2 of the 50 symbols of rs-bat and none on the other four corpora (the five corpora hold 32, 8, 0, 338 and 635 such
+calls). The counted entry "N more tests" appears in 25 of the 50 answers of rs-bat (median N 19, folded into the
+line of 40 in 3), 5 of rs-fd (107), 20 of rs-mini-redis (14), 37 of rs-ripgrep (502, folded in 13) and 13 of rs-serde (55). One `impact` query takes
+about 60 ms of CPU on rs-ripgrep (44 before the repeating search) and about 1 ms on 150 crates with 6000 tests.
+
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format
 json` (a `compiler-artifact` for each test binary built, `compiler-message` for each compiler error, `build-finished`) and
@@ -1309,9 +1432,8 @@ inside a workspace is named too). The arguments:
   submodules (a note names the submodules in other files). A path whose module path cannot be taken as certain (`#[path]`, a file the
   crate declares twice, `include!`, a macro that may declare a module, modules ripple could not read) is the whole target, and a note
   says why. A `harness = false` target has no list, so the whole target runs, with a note;
-- the id `impact` lists for a test function: a Rust repo has no collected tests, so `impact`'s `tests` is empty and a test
-  function is listed among the callers as `src/lib:tests::adds` (file path without `.rs`, `mod.rs` folded into its directory)
-  under its file. `check` takes that id and the `file.rs::tests::adds` form (`r#match` as written). A name the list does not have is
+- the id `impact` lists for a test (see **Rust tests in `impact`** above): `file.rs::module::name`, written as it is in the file (`r#match`
+  as written; a symbol id such as `src/lib:tests::adds` is still taken and turned into that form). A name the list does not have is
   "no test named X exists in TARGET (its test binary lists N tests)", a problem, and nothing is run for it; a function written with no
   attribute at all is refused before anything runs, since no attribute means no test.
 
