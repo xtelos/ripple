@@ -1748,7 +1748,14 @@ name that a supertype from outside the repo may have as a member type are not de
 `override` edge to each method in a repo subtype that overrides it (anonymous classes and enum constant bodies included;
 a type variable counts as what the subtype's `implements Visitor<Item>` makes of it, and a method a subtype inherits from
 a superclass counts too), but not `super.m()`, `Type.m()` or `new T().m()`. Generics are erased, so a value typed by a type variable, an array
-element, the result of a call into the JDK or an untyped lambda parameter is unresolved.
+element, the result of a call into the JDK or an untyped lambda parameter is unresolved. The `super()` nobody wrote is a call too (JLS
+8.8.7, 8.8.9): a constructor whose body starts with neither `this(...)` nor `super(...)` has an edge to the constructor of the repo
+superclass that takes no arguments (a private one inside its top-level class, a protected one from any package, the varargs one only when
+none takes nothing), and so does a class with no constructor, from its own symbol, which is what `new D()` calls: impact on the superclass
+constructor then reaches the code that only builds a subclass. An enum, a record and an interface have none, an anonymous class passes the
+arguments of its `new` to the constructor the creating call already names, a superclass from outside the repo runs no repo code, and one that
+only an unread file may declare is an unresolved `super (implicit)`. `tests/test_java_implicit_super.py` compiles and runs each shape and
+holds the edges to what the JVM did, and the javac probes pair 95 of these edges with javac's own invoke.
 
 **ripple does not know the JDK's or a library's members, so it does not guess them.** A method of a class that extends or
 implements a type from outside the repo (`class Ledger extends Writer`) cannot be proven to be the one a call means,
