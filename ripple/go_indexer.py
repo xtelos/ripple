@@ -421,6 +421,11 @@ class Package:
         self.vars: dict[str, VarInfo] = {}
         self.names: dict[str, set[str]] = defaultdict(set)  # every package-level name -> what it is declared as
         self.declared_in: dict[str, list[FileInfo]] = defaultdict(list)  # every package-level name -> the files that declare it
+        # every package-level name -> (what it is declared as, the file that declares it): what Resolver.kinds reads, so that a
+        # caller that cannot see a _test.go file of this package is not told what that file declares the name as
+        self.kinded: dict[str, list[tuple[str, FileInfo]]] = defaultdict(list)
+        # every type name -> its declarations (file, spec, damaged), in order: Resolver.type_view replays the ones a caller can see
+        self.type_specs: dict[str, list[tuple[FileInfo, object, bool]]] = defaultdict(list)
         self.floating: set[str] = set()  # method names that may belong to any type of the package (see Resolver.float_methods)
         self.symbols: list[Symbol] = []
         self.inits: list[FuncDecl] = []
@@ -430,6 +435,7 @@ class Package:
     def declare_name(self, name: str, kind: str, info: FileInfo) -> None:
         self.names[name].add(kind)
         self.declared_in[name].append(info)
+        self.kinded[name].append((kind, info))
 
     def type_info(self, name: str) -> TypeInfo:
         if name not in self.types:
@@ -1072,12 +1078,18 @@ class Program:
         if name == "_":
             return
         package.declare_name(name, "type", info)
+        package.type_specs[name].append((info, spec, damaged))
         type_info = package.type_info(name)
+        package.symbols.append(self.symbol(self.clash(ids, f"{package.id}:{name}"), "class", info, spec))
+        self.fill_type(type_info, info, spec, damaged)
+
+    @staticmethod
+    def fill_type(type_info: TypeInfo, info: FileInfo, spec, damaged: bool) -> None:
+        """Read one declaration of a type into its TypeInfo. A second declaration makes the type ambiguous (kind "other")."""
         type_info.declarations += 1
         type_info.aliased = type_info.aliased or spec.type == "type_alias"
         type_info.file, type_info.node, type_info.damaged = info, spec, damaged or spec.has_error
         type_info.tparams = type_parameter_names(spec)
-        package.symbols.append(self.symbol(self.clash(ids, f"{package.id}:{name}"), "class", info, spec))
         body = field_of(spec, "type")
         if type_info.ambiguous or type_info.damaged or body is None:
             type_info.kind = "other"
@@ -1275,6 +1287,7 @@ class Resolver:
         self.expressions: dict[str, object] = {}
         self.unit_imports: dict[tuple, tuple[str, Package | None]] = {}
         self.var_types: dict[tuple[int, str], object] = {}
+        self.type_views: dict[tuple, TypeInfo] = {}  # (package, name, the declarations a view has) -> the view (see type_view)
         self.caller = ""
         self.some_unreadable = any(p.unreadable for p in program.packages.values())
 
@@ -1467,8 +1480,9 @@ class Resolver:
             if name in UNIVERSE_TYPES:
                 return ("builtin", name)
             for dot in info.dots:
-                if dot.package is not None and name in dot.package.types and dot.package.types[name].declarations and not self.hidden_name(dot.package, name, info):
-                    return self.named(dot.package.types[name])
+                declared = self.type_view(dot.package, name, info) if dot.package is not None else None
+                if declared is not None and declared.declarations:  # only the declarations of the files `info` has: see type_view
+                    return self.named(declared)
             return None
         if kind == "qualified_type":
             entry = self.import_entry(info, text(field_of(node, "package")))
@@ -1476,8 +1490,8 @@ class Resolver:
             if entry is None:
                 return None
             if entry.kind == "repo":
-                declared = entry.package.types.get(name)  # a type only another directory's tests declare is not in the build of `info`
-                return self.named(declared) if declared is not None and declared.declarations and not self.hidden_name(entry.package, name, info) else None
+                declared = self.type_view(entry.package, name, info)  # a type only another directory's tests declare is not in the build of `info`
+                return self.named(declared) if declared is not None and declared.declarations else None
             if entry.kind in ("outside", "published", "cgo"):
                 return ("ext", f"{entry.path}.{name}")
         return None
@@ -1673,6 +1687,63 @@ class Resolver:
         that a file the caller does have declares too is not hidden, and one of a package the caller is in never is."""
         files = package.declared_in.get(name)
         return bool(files) and all(self.hidden_file(f, seen_from) for f in files)
+
+    def kinds(self, package: Package, name: str, seen_from: FileInfo | None = None) -> set[str]:
+        """What a package-level name of another package is declared as in the files the file being read (`seen_from`) has: a
+        _test.go file it cannot see (hidden_file) says nothing about the name, so a function in d/f_linux.go beside a variable of
+        the same name in d/f_windows_test.go is a function for a caller in another directory, which Go compiles against the
+        library file alone. Package.names holds the kinds of every declaration, whoever asks, and is for a caller in the package
+        itself (it never hides a file of its own directory). Empty when every declaration is hidden: see hidden_name.
+        Every caller of this uses the answer for the file being read at once and keeps none of it: a memo of anything derived from
+        it must key on who read it (naming), and the memos that read a type (results_of, interface_shape) read it for the file that
+        writes it (type_view's `seen_from`), whoever is being resolved."""
+        return {kind for kind, file in package.kinded.get(name, ()) if not self.hidden_file(file, seen_from)}
+
+    def type_view(self, package: Package, name: str, seen_from: FileInfo | None = None) -> TypeInfo | None:
+        """The type a package-level name of a package is for the file being read: the declarations of it in the files that file
+        has (hidden_file), read as the type the package would be with no other. A type declared in a library file of d and again
+        in a test file of d (`type T struct{ R }` in d/t_linux.go, `type T struct{ Base }` in d/t_windows_test.go) is two
+        declarations for the test binary of d and one for every other build, which has the library file alone. The package's own
+        TypeInfo when no declaration is hidden (a caller in d itself, in d's external test package, or in a directory whose test
+        binary may link d's test files: every one of them keeps the ambiguity); None when every declaration is hidden. The view
+        shares the methods of the type (the walk filters them by file) and is kept, one object for each set of declarations."""
+        declared = package.types.get(name)
+        specs = package.type_specs.get(name, ())
+        if declared is None or not specs:
+            return declared
+        seen = [s for s in specs if not self.hidden_file(s[0], seen_from)]
+        if len(seen) == len(specs):
+            return declared
+        if not seen:
+            return None
+        key = (id(package), name, tuple(id(s[1]) for s in seen))
+        if key not in self.type_views:
+            view = TypeInfo(package, name)
+            view.methods = declared.methods
+            for info, spec, damaged in seen:
+                self.program.fill_type(view, info, spec, damaged)
+            self.type_views[key] = view
+        return self.type_views[key]
+
+    def package_name(self, package: Package, member: str):
+        """What `package.member` is when the file being read names a name of another repo package: ("func", decls) for the
+        declarations of a function it has, ("type", ty) for a type (a conversion: no code runs), or ("open", reason) for a name
+        that proves to be neither: declared as more than one thing in the files it has (CONFLICT), declared in a way a file ripple
+        could not read may change (unread), only in _test.go files of another directory, a variable, or no name ripple read."""
+        kinds = self.kinds(package, member)
+        if len(kinds) > 1:
+            return ("open", CONFLICT)
+        if package.names.get(member) and self.unsure(package, member):
+            return ("open", self.unread(package))
+        if self.hidden_name(package, member):
+            return ("open", ONLY_IN_TESTS)  # a function, variable, constant or type that only another directory's tests declare
+        if "func" in kinds:
+            return ("func", self.visible(package.funcs[member]))
+        if "type" in kinds:
+            return ("type", self.named(self.type_view(package, member)))
+        if "var" in kinds:
+            return ("open", PACKAGE_VARIABLE)
+        return ("open", OTHER_PACKAGE_NAME)
 
     def in_every_build(self, decl: FuncDecl) -> bool:
         """Whether the declaration is there in every build that has the call being resolved: a declaration in no
@@ -2085,7 +2156,9 @@ class Resolver:
             if entry is None or info.package.unreadable:
                 return None
             if entry.kind == "repo":
-                return self.canonical_declared(entry.package.types.get(name), depth)
+                # only the declarations of the files `info` has: a type that only d's test files declare is no type of a file that
+                # d's test binary does not link, and two files that write `d.T` mean one type only when both have the same declaration
+                return self.canonical_declared(self.type_view(entry.package, name, info), depth)
             if entry.kind in ("outside", "published"):
                 return f"{entry.path}.{name}"  # the same import path and name is the same type, aliased in its package or not
         return None
@@ -2585,9 +2658,10 @@ class Resolver:
                 package = entry.package
                 if self.unsure(package, member) or self.hidden_name(package, member):
                     return None
-                if member in package.vars and len(package.names[member]) == 1:
+                kinds = self.kinds(package, member)
+                if member in package.vars and kinds == {"var"}:
                     return self.var_type(package, member)
-                if member in package.funcs and len(package.names[member]) == 1:
+                if member in package.funcs and kinds == {"func"}:
                     return ("func", self.results_of(self.visible(package.funcs[member])))
                 return None
             if entry.kind in ("outside", "published", "cgo"):
@@ -2650,14 +2724,15 @@ class Resolver:
                 continue
             if dot.package is not None and name in dot.package.names:
                 package = dot.package
-                if len(package.names[name]) > 1:
+                kinds = self.kinds(package, name)  # the declarations of the files this file has: see kinds
+                if len(kinds) > 1:
                     return ("conflict",)
                 if self.unsure(package, name):
                     return ("hidden", package)
-                if "func" in package.names[name]:
+                if "func" in kinds:
                     return ("func", self.visible(package.funcs[name]))
-                if "type" in package.names[name]:
-                    return ("type", self.named(package.types[name]))
+                if "type" in kinds:
+                    return ("type", self.named(self.type_view(package, name)))
                 return ("var", package.vars.get(name))
         if name in UNIVERSE_FUNCTIONS:
             return ("universe", name)
@@ -2680,6 +2755,16 @@ class Resolver:
         self.expr(field_of(node, "operand"), env)
         if ty is not None and ty.type == "generic_type":
             function = field_of(ty, "type")
+            member = self.repo_member(function, env)
+            if member is not None:  # `d.G[int](x)`: what d.G is for this file is package_name's, and a name that proves to be neither a function nor a type is a record, not silence
+                how, found = self.package_name(*member)
+                if how == "func":
+                    self.edge(found, node)
+                    return self.first(self.results_of(found), want_tuple)
+                if how == "open":
+                    self.unresolved(node, shown(ty), found)
+                    return None
+                return found
             found = self.function_named(function, env)
             if found is not None:
                 self.edge(found, node)
@@ -2699,8 +2784,9 @@ class Resolver:
         """The reason a call is left open when the name it is written with (a generic function or a type, `Only`, `d.Only`, `d.T`) is
         declared in _test.go files of another directory alone, so that no build of the file being read has it and Go reports it
         undefined: ONLY_IN_TESTS, for the dot-imported name of name_value or a qualified one that hidden_name says no file of the
-        caller's builds declares. When a file ripple could not read may declare the name, the call is open for that reason instead,
-        and every other name is None (the caller reads it as it always did)."""
+        caller's builds declares. When a file ripple could not read may declare the name, the call is open for that reason instead
+        (UNREAD_FILE), and so it is, as CONFLICT, for a bare name declared as more than one thing: otherwise the caller would call
+        it a map or slice of functions, which is not what it is. Every other name is None (the caller reads it as it always did)."""
         node = unwrap(node, ("parenthesized_expression",))
         if node.type in ("identifier", "type_identifier"):
             name = text(node)
@@ -2709,8 +2795,10 @@ class Resolver:
             found = self.name_value(name, env)
             if found[0] == "tests_only":
                 return ONLY_IN_TESTS
-            if found[0] == "hidden" and found[1] is not env.info.package and self.hidden_name(found[1], name):
-                return self.unread(found[1])
+            if found[0] == "hidden":
+                return self.unread(found[1])  # a file ripple could not read may declare it another way
+            if found[0] == "conflict":
+                return CONFLICT  # it is more than one thing in the files this file has, and which one wins is not known
             return None
         entry = None
         if node.type == "selector_expression":
@@ -2722,6 +2810,17 @@ class Resolver:
         if entry is None or entry.kind != "repo" or not self.hidden_name(entry.package, member):
             return None
         return self.unread(entry.package) if self.unsure(entry.package, member) else ONLY_IN_TESTS
+
+    def repo_member(self, node, env: Env) -> tuple[Package, str] | None:
+        """(package, name) of `d.X` (an expression or a qualified type) when d is an import of a package of the repo, else None."""
+        node = unwrap(node, ("parenthesized_expression",))
+        if node.type == "selector_expression":
+            entry, member = self.qualifier(field_of(node, "operand"), env), text(field_of(node, "field"))
+        elif node.type == "qualified_type":
+            entry, member = self.import_entry(env.info, text(field_of(node, "package"))), text(field_of(node, "name"))
+        else:
+            return None
+        return (entry.package, member) if entry is not None and entry.kind == "repo" and entry.package is not None else None
 
     def function_named(self, node, env: Env) -> list[FuncDecl] | None:
         """The declarations of the repo function a bare or imported name denotes, None when it is not one."""
@@ -2742,7 +2841,7 @@ class Resolver:
             entry is not None
             and entry.kind == "repo"
             and member in entry.package.funcs
-            and len(entry.package.names[member]) == 1
+            and self.kinds(entry.package, member) == {"func"}
             and not self.unsure(entry.package, member)
             and not self.hidden_name(entry.package, member)
         ):
@@ -2778,6 +2877,12 @@ class Resolver:
         if callee.type == "selector_expression":
             return self.call_selector(node, callee, written, env, want_tuple)
         if callee.type == "unary_expression" and callee.child(0).type == "*":
+            member = self.repo_member(field_of(callee, "operand"), env)
+            if member is not None:
+                how, found = self.package_name(*member)
+                if how == "open":
+                    self.unresolved(node, written, found)  # `(*d.T)(x)` where d.T is not a type this file has, or may be another thing (a pointer to a function)
+                    return None
             reason = self.only_in_tests(field_of(callee, "operand"), env)
             if reason is not None:
                 self.unresolved(node, written, reason)  # `(*d.T)(x)` for a type that no build of this file has
@@ -2813,7 +2918,7 @@ class Resolver:
             return self.name_value(text(node), env)[0] == "type"
         if node.type == "selector_expression":
             entry = self.qualifier(field_of(node, "operand"), env)
-            return entry is not None and entry.kind == "repo" and "type" in entry.package.names.get(text(field_of(node, "field")), ())
+            return entry is not None and entry.kind == "repo" and "type" in self.kinds(entry.package, text(field_of(node, "field")))
         return False
 
     def call_name(self, node, callee, written: str, env: Env, want_tuple: bool, argument_types: list):
@@ -2921,24 +3026,13 @@ class Resolver:
     def call_package(self, node, entry: Import, member: str, written: str, want_tuple: bool):
         kind = entry.kind
         if kind == "repo":
-            package = entry.package
-            kinds = package.names.get(member, set())
-            if len(kinds) > 1:
-                self.unresolved(node, written, CONFLICT)
-            elif kinds and self.unsure(package, member):
-                self.unresolved(node, written, self.unread(package))
-            elif self.hidden_name(package, member):
-                self.unresolved(node, written, ONLY_IN_TESTS)  # a function, variable, constant or type that only another directory's tests declare
-            elif "func" in kinds:
-                found = self.visible(package.funcs[member])
+            how, found = self.package_name(entry.package, member)
+            if how == "func":
                 self.edge(found, node)
                 return self.first(self.results_of(found), want_tuple)
-            elif "type" in kinds:
-                return self.named(package.types[member])  # a conversion
-            elif "var" in kinds:
-                self.unresolved(node, written, PACKAGE_VARIABLE)
-            else:
-                self.unresolved(node, written, OTHER_PACKAGE_NAME)
+            if how == "type":
+                return found  # a conversion
+            self.unresolved(node, written, found)
             return None
         if kind == "cgo":
             self.unresolved(node, written, CGO)  # C code may call any //export-ed Go function of the repo

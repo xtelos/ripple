@@ -701,9 +701,16 @@ and so a method reached through its type) names nothing for that caller: the cal
 does not compile it. That holds on every way of writing the call: `d.Only(x)`, a dot import's `Only(x)`, a generic call
 (`Only[int](x)`, `d.Only[int](x)`), a conversion to the type (`d.T(x)`, `(*d.T)(x)`, `Box[int](x)`). It is not said when a file
 ripple could not read may declare the name, or when a dot import of a package outside the repo may bind it: the call is then
-unresolved for another reason, except that a generic call or conversion a library file writes through the name of a package with
-an unreadable file is, as before, not recorded at all. A name declared as one kind in a library file and as another in a test file is still read as one name with
-two meanings, so a call through it stays unresolved. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
+unresolved for another reason (a generic call or a conversion written through a package with an unreadable file, `d.X[int](1)` or
+`(*d.T)(nil)`, is open for that reason; it used to leave no record). A name declared as one kind in a library file of `d` and as
+another in a test file of `d` (a function in `d/f_linux.go`, a variable in `d/f_windows_test.go`) is the library one for a caller
+that cannot see the test file, so `d.F()` in `e` draws its edge, and a type declared in both is the library type for it; for a
+caller that may see the test file (`d`'s external test package, a library file `d`'s tests link) it is still a name with two
+meanings, so a call through it stays unresolved, and a generic call, a conversion or a pointer conversion through it says so
+instead of leaving no record. The type a result names (`func Mk() T` in `d/d.go`) is read from `d`'s own file, which has both
+declarations, so it stays one ambiguous type for every caller (a lost edge, never a wrong one). The type text that decides
+whether a type implements an interface reads a type `d.T` through the test files the file that writes it has: a type only `d`'s
+tests declare is no type of a package no test binary of `d` links, which no program builds, so no `implements` edge goes there. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
 a helper that `export_test.go` exports) is as sure for the external test package as for the package's own tests, and not
 sure for a library file or another directory's tests. Every memo is keyed on what the calling file changes about its answer
 (the declarations its build has, how a name reads in it), so a call's answer does not depend on which call was resolved
