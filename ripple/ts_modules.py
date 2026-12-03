@@ -98,9 +98,14 @@ NODE_ORDER = (".js",)
 # esbuild's resolveExtensions (its default): no .mjs, .mts, .cjs or .cts (`./lib` beside only lib.mjs fails to resolve, run on 0.28.0), and .css
 # before .json. Vite adds .mjs and .mts (BUNDLER_ORDER) and, in `vite build` only, .cjs as the last thing it tries (see `_unread`); nothing adds .cts.
 ESBUILD_ORDER = (".tsx", ".ts", ".jsx", ".js", ".css", ".json")
-# What Vite tries for a path with a trailing slash, `.` or `..`, before the directory: its extensions, then `.json`, and `vite build` (not the
-# dev server) `.cjs` as the last thing it tries.
-VITE_ORDER = (*BUNDLER_ORDER, ".json", ".cjs")
+# What Vite tries for a path with a trailing slash, `.` or `..`, before the directory: its extensions, then `.json`. (`vite build` also loads a
+# `.cjs` there, but as the last thing it tries, after the directory's index: see `_unread`.) A `.js` written for what the build makes of a `.ts`
+# is read the same way (`./lib.js/` loaded src/lib.ts, for either importer): Vite's own table, which has no `.ts` for a `.jsx` and no `.cts`
+# for a `.js`.
+VITE_ORDER = (*BUNDLER_ORDER, ".json")
+VITE_REWRITES = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+# The index files the compiler takes for a directory, in its order.
+COMPILER_INDEX = (".ts", ".tsx", ".d.ts", ".js", ".jsx")
 ADDED = "extension"  # the second item of an `_unread` answer that names a file only by the extension a resolver adds (`.json`)
 # The extensions of a same-named file that keep a file out of a wildcard include (the compiler's extension priority:
 # m.ts beside m.js holds m.ts only; a declaration file does not outrank a .js).
@@ -884,7 +889,13 @@ class ModuleMap:
             if directory:
                 twin = self._slash_file(base, VITE_ORDER)
                 if twin is not None:
-                    return "unresolved", self._slash_reason(specifier, base, twin, "`vite build` (the dev server adds no .cjs)" if twin.endswith(".cjs") else "Vite (dev and build)")
+                    return "unresolved", self._slash_reason(specifier, base, twin, "Vite (dev and build)", True)
+                source = self._slash_source(base)
+                if source is not None:
+                    return "unresolved", (
+                        f"`{specifier}` is written with a trailing slash, and Vite (dev and build) takes {source} for it, reading the written extension as what the "
+                        "build makes of that source, which the other resolvers do not: which file it names is not known"
+                    )
             found, why = self._pick([base], importer, specifier, directory)
             if why:
                 return "unresolved", why
@@ -924,19 +935,27 @@ class ModuleMap:
                 twin = self._file_of(places)
                 if twin is not None:
                     return "unresolved", (
-                        f"`{specifier}` is written with a trailing slash, which names the directory (the compiler takes its index file), "
+                        f"`{specifier}` is written with a trailing slash, which names the directory (the compiler takes its index file if it has one), "
                         f"and {twin} is the file a bundler takes for it: which one it names is not known"
                     )
             if not directory:
-                for place in self._slash_places(specifier, governor):
-                    twin = self._slash_file(place, ESBUILD_ORDER)
-                    if twin is not None:
-                        return "unresolved", self._slash_reason(specifier, place, twin, "esbuild")
+                # a `paths` target written with a slash (`a/lib/`): the compiler takes the directory's index, esbuild the file `a/lib.js` first. Only
+                # the first place that holds a file for the path is read, so a slash target behind one that holds it (`["b/x", "a/lib/"]` with a b/x.js)
+                # is never asked
+                targets = self._targets(specifier, governor)
+                slashed = [i for i, (raw, target) in enumerate(zip(self._raw_places(specifier, governor), targets)) if target is not None and raw.endswith("/")]
+                for i, place in enumerate(places[: slashed[-1] + 1] if slashed else []):
+                    if i in slashed:
+                        twin = self._slash_file(place, ESBUILD_ORDER)
+                        if twin is not None:
+                            return "unresolved", self._slash_reason(specifier, place, twin, "esbuild", False)
+                    if i < slashed[-1] and self._holds(place):
+                        break
             # a target written as a JSON file (`a/x.json`) that is the first to hold a file for the path: esbuild and tsc both load it (the
             # latter with resolveJsonModule off too), whatever a later target or a `.js` beside it holds, and it holds no code, so the import
             # is the package `./data.json` is. A Node builtin is the builtin to Node whatever a config maps it to.
             builtin = specifier in NODE_BUILTINS or specifier.startswith("node:")
-            data = None if directory or builtin else self._leading_data(places)
+            data = None if directory or builtin else self._leading_data(places, self._targets(specifier, governor))
             if data is not None:
                 places, found, why = places[: data + 1], None, ""
             else:
@@ -982,7 +1001,14 @@ class ModuleMap:
                 continue
             if self._exists(place):
                 if place.endswith(DECLARATIONS) or self._repo_source(place):
-                    return "unresolved", self._unread_reason(specifier, place, written=True)
+                    return "unresolved", self._unread_reason(specifier, place, written=True, directory=directory)
+                where = self._workspace(place)
+                if where is not None:
+                    return "unresolved", (
+                        f"`{specifier}` names {place}, a link to the directory {where} of this repo (a workspace package), whose entry its package.json "
+                        "(`main`, `module`, `types`, `exports`) or an index file chooses, and ripple reads nothing through a link in node_modules, so which "
+                        "file it names is not known"
+                    )
                 found = ""
                 continue
             hit = self._on_disk(place, directory, self._holds_code)
@@ -998,26 +1024,49 @@ class ModuleMap:
             other = self._twin(place, ".node") or self._twin(place, ".css")
             if other is not None:
                 return "unresolved", self._unread_reason(specifier, other)
-        if found is None and not directory:
-            # `vite build` adds `.cjs` as the last thing it tries (its commonjs plugin: `./lib` beside only lib.cjs loaded it), where esbuild,
-            # tsc and Node's require resolve nothing: a path that one tool loads is no missing path. (A trailing slash is read before this: see
-            # `_slash_file`.)
+        if found is None:
+            # `vite build` adds `.cjs` as the last thing it tries (its commonjs plugin: `./lib` beside only lib.cjs loaded it, and so did `./lib/`
+            # where there is no directory), after the directory's index, where esbuild, tsc and Node's require resolve nothing: a path that one tool
+            # loads is no missing path. A link that leaves the repo is the file Vite loads too.
             for place in places:
                 cjs = self._twin(place, ".cjs")
-                if cjs is not None and self._repo_source(cjs):
-                    return "unresolved", self._unread_reason(specifier, cjs)
+                if cjs is not None and (self._repo_source(cjs) or self._outside(cjs)):
+                    return "unresolved", self._unread_reason(specifier, cjs, directory=directory)
         return None if found is None else ("file", found)
 
-    def _leading_data(self, places: list[str]) -> int | None:
-        """The index of the first place that holds a file for the path when that file is a JSON file written as the place (`a/x.json`, or a link
-        to a `.json` file), else None: an earlier place that holds anything else (code the walk reads, a file `_earlier_file` finds, a directory)
-        decides first, and the compiler's own order then applies (`_pick`)."""
+    def _leading_data(self, places: list[str], targets: list[str | None]) -> int | None:
+        """The index of the first place that holds a file for the path when that file is a JSON file the place is written as (a `paths` target
+        `a/x.json`, or a link to a `.json` file), else None: an earlier place that holds anything else (code the walk reads, a file
+        `_earlier_file` finds, a directory) decides first, and the compiler's own order then applies (`_pick`). A link from node_modules to a
+        directory of the repo is not tested here: the places up to the JSON one go to `_unread`, which finds it. Only a TARGET written with the
+        extension counts (`targets` has each place's `paths` target before `*` is filled in, None for the baseUrl place): tsc reads the extension
+        of the target, and a `.json` that the specifier or `*` supplies is a name it adds an extension to (`x.json.ts` beside `x.json`), where
+        esbuild takes the JSON file, so the two disagree whenever resolveJsonModule is off."""
         for i, place in enumerate(places):
-            if self._is_json(place):
+            target = targets[i] if i < len(targets) else None
+            if target is not None and target.endswith(".json") and self._is_json(place):
                 return i
-            if self._first([place], False, False) or self._first([place], True, False) or self._earlier_file(place) or self._directory(place):
+            if self._holds(place) or self._directory(place):
                 return None
         return None
+
+    def _holds(self, place: str) -> bool:
+        """Whether the place holds a file for the path: code the walk reads (either pass), or a file `_earlier_file` finds."""
+        return bool(self._first([place], False, False) or self._first([place], True, False) or self._earlier_file(place))
+
+    def _workspace(self, place: str) -> str | None:
+        """The repo-relative directory the place leads to when it is a directory of the repo reached through a link from a path the repo
+        keeps no code under (`node_modules/foo` linked to packages/foo, a workspace package), else None. `_directory` refuses such a path
+        for being a package's, but the tools load the repo's file behind it: esbuild and tsc loaded packages/foo/lib.js for it."""
+        state = [] if above_root(place) else self._probe(place)
+        if not state or state[0] != "d" or len(state) < 2 or state[1] is None:
+            return None
+        return None if any(part in IMPLICIT_EXCLUDES for part in state[1].split("/")) else state[1]
+
+    def _outside(self, rel: str) -> bool:
+        """Whether the repo-relative path is a file that is a link leading out of the repo."""
+        state = self._probe(rel)
+        return bool(state) and state[0] == "f" and not self._within(state)
 
     def _is_json(self, place: str) -> bool:
         """Whether the place is a file really inside the repo, written with the extension `.json`, that is JSON itself or a link to a JSON file."""
@@ -1033,17 +1082,52 @@ class ModuleMap:
         that is a file of the repo. Vite (dev and build) does it for a relative path with a trailing slash, `.` and `..` (`./lib/` loaded
         src/lib.js, and `..` from src/sub loaded src.js beside the directory src), esbuild for a `paths` target written with one. The compiler
         and Node's require take the directory's index only. The root has no such file (`.` is the directory itself), and a path through a
-        package's directory is a package's."""
+        package's directory is a package's. A link that leaves the repo is the file the tools load (`_twin`), and `.cjs` is not tried here: Vite's
+        build takes it after the directory's index (see `_unread`)."""
         if base == "." or above_root(base) or any(part in IMPLICIT_EXCLUDES for part in base.split("/")):
             return None
-        return next((base + ext for ext in order if self._is_file(base + ext)), None)
+        return next((base + ext for ext in order if self._twin(base, ext)), None)
 
-    def _slash_reason(self, specifier: str, base: str, twin: str, who: str) -> str:
-        index = next((name for name in (f"{'' if base == '.' else base + '/'}index{ext}" for ext in PROBED) if self._is_file(name)), None)
-        entry = f"its index file {index}" if index else "its index file (there is none that ripple reads)"
+    def _slash_source(self, base: str) -> str | None:
+        """The source file Vite takes for a relative path written with a trailing slash and a `.js`, `.jsx`, `.mjs` or `.cjs` extension when the
+        file of that name is not there (`./lib.js/` loaded src/lib.ts, `./lib.mjs/` src/lib.mts), for an importer of either language, else None.
+        Where the written file exists Vite loads it, and `_unread` judges it."""
+        if base == "." or above_root(base) or any(part in IMPLICIT_EXCLUDES for part in base.split("/")) or self._twin(base, "") is not None:
+            return None
+        for ext, others in VITE_REWRITES.items():
+            if base.endswith(ext):
+                return next((name for name in (base[: -len(ext)] + other for other in others) if self._twin(name, "")), None)
+        return None
+
+    def _slash_reason(self, specifier: str, base: str, twin: str, who: str, relative: bool) -> str:
+        """Why an import that names the directory `base/` and has the file `twin` beside it is unresolved. Only a tool that does what it says
+        is named: the compiler takes the directory's index for a relative path and for a `paths` target alike, Node's require only for a relative
+        path whose directory has an index.js (it reads no `paths`, and loads neither a .ts nor a .tsx index), and where there is no directory
+        both resolve nothing."""
+        pre = base + "/"
+        require = "Node's require"
+        if self._directory(base):
+            compiler = next((f"{pre}index{ext}" for ext in COMPILER_INDEX if self._is_file(f"{pre}index{ext}")), None)
+            node = f"{pre}index.js" if relative and self._is_file(f"{pre}index.js") else None
+            if self._has_package_json(base):
+                side = f"the directory {base}/, whose entry its package.json chooses"
+            elif compiler is not None and node == compiler:
+                side = f"the directory {base}/ (the compiler and {require} take its index file {compiler})"
+            elif compiler is not None and node is not None:
+                side = f"the directory {base}/ (the compiler takes its index file {compiler} and {require} {node})"
+            elif compiler is not None:
+                side = f"the directory {base}/ (the compiler takes its index file {compiler})"
+            else:
+                side = f"the directory {base}/, which holds no index file ripple reads"
+        elif (self._probe(base) or [""])[0] == "d":
+            side = f"the directory {base}/, a link that leaves the repo, which ripple does not read"
+        elif relative:
+            side = f"no directory (there is no {base}/, so the compiler and {require} resolve nothing for it)"
+        else:
+            side = f"no directory (there is no {base}/, so the compiler resolves nothing for it)"
         return (
-            f"`{specifier}` names the directory {base}/ to the compiler and Node's require ({entry}), and the file {twin} to {who}, which tries the file "
-            "of the directory's name before the directory, so which one it names is not known"
+            f"`{specifier}` names {side}, and the file {twin} to {who}, which tries the file of the directory's name before the directory, "
+            "so which one it names is not known"
         )
 
     def _holds_code(self, rel: str) -> bool:
@@ -1102,7 +1186,7 @@ class ModuleMap:
         files, indexes = self._spellings(base, directory)
         return next((name for name in [*files, *indexes] if not above_root(name) and self._is_file(name) and keep(name)), None)
 
-    def _unread_reason(self, specifier: str, path: str, written: bool = False) -> str:
+    def _unread_reason(self, specifier: str, path: str, written: bool = False, directory: bool = False) -> str:
         """Why an import that names the file `path` of the repo, which ripple does not read as a module, is left unresolved. Every reason
         names only tools that load the file for this specifier: a relative path is read by all of them, a bare name only through the config
         (esbuild and the compiler read baseUrl and paths, Vite needs a plugin, Node's require reaches the file only through NODE_PATH, which
@@ -1116,6 +1200,19 @@ class ModuleMap:
             )
         if path.endswith(DECLARATIONS):
             return f"`{specifier}` names {path}, a declaration file: it holds types and no code, so what a name from it runs is not known"
+        if directory and not bare and written:
+            # a path written with a trailing slash that is a file: Vite loads the file (dev and build), and the tools that read a slash as the
+            # directory (Node's require, esbuild, the compiler) resolve nothing for it
+            return (
+                f"`{specifier}` is written with a trailing slash and names the file {path}: Vite (dev and build) loads the file, and Node's require, "
+                "esbuild and the compiler, which read the slash as a directory, resolve nothing, so which file it names is not known"
+            )
+        if directory and not bare and path.endswith(".cjs"):
+            return (
+                f"`{specifier}` is written with a trailing slash and names no directory of the repo, and `vite build` loads the file {path} for it "
+                "as the last thing it tries (its commonjs plugin; the dev server does not), where Node's require, esbuild and the compiler resolve "
+                "nothing, so which file it names is not known"
+            )
         if path.endswith(".cjs") and not written:
             who = "Vite (through a plugin that reads the config)" if bare else "Vite's build"
             return (
@@ -1165,9 +1262,12 @@ class ModuleMap:
         ext = posixpath.splitext(posixpath.basename(path))[1]
         who = "Node's require (it reaches the file only through NODE_PATH, which it searches after node_modules)" if bare else "Node's require"
         what = "loads it as a native addon" if ext == ".node" else "runs it as JavaScript, as it does any extension it has no loader for"
+        others = "a bundler that reads the config may load it as data (esbuild's `.css` and `.txt` loaders)" if bare else (
+            "a bundler may load it as data (esbuild's `.css` and `.txt` loaders, Vite's assets)"
+        )
         return (
-            f"`{specifier}` names {path}, a file of the repo with the extension `{ext}`: {who} {what}, and a bundler may load it as data "
-            "(esbuild's `.css` and `.txt` loaders, Vite's assets) or refuse it, so what a call through it runs is not known"
+            f"`{specifier}` names {path}, a file of the repo with the extension `{ext}`: {who} {what}, and {others} or refuse it, so what a call "
+            "through it runs is not known"
         )
 
     def _reached(self, found: str, specifier: str, importer: str) -> tuple[str, str]:
@@ -1308,15 +1408,18 @@ class ModuleMap:
         looks: each target of the longest `paths` pattern that matches, then the specifier under `baseUrl`."""
         return [posixpath.normpath(raw) for raw in self._raw_places(specifier, config)]
 
-    def _slash_places(self, specifier: str, config: TsConfig) -> list[str]:
-        """The places (as `_places` has them) whose `paths` target is written with a trailing slash (`"@/x": ["a/lib/"]`): the compiler takes the
-        directory's index for it, and esbuild the file `a/lib.js` first. The `baseUrl` place is not one: a slash on the specifier is `directory`."""
-        found = self._raw_places(specifier, config)
+    def _targets(self, specifier: str, config: TsConfig) -> list[str | None]:
+        """For each place `_places` has: the `paths` target it came from as written, before `*` is filled in (`a/*`), and None for the `baseUrl`
+        place. A rule about how a target is written (a slash at its end, `.json`) asks this and not the place: `*` may supply either."""
+        best, _ = self._best_pattern(specifier, config)
+        found: list[str | None] = list(config.paths[best]) if best is not None else []
         if config.base_url is not None:
-            found = found[:-1]
-        return [posixpath.normpath(raw) for raw in found if raw.endswith("/")]
+            found.append(None)
+        return found
 
-    def _raw_places(self, specifier: str, config: TsConfig) -> list[str]:
+    @staticmethod
+    def _best_pattern(specifier: str, config: TsConfig) -> tuple[str | None, str]:
+        """(the longest `paths` pattern that matches the specifier, what its `*` captured)."""
         best, captured = None, ""
         for pattern in config.paths:
             star = pattern.find("*")
@@ -1328,6 +1431,10 @@ class ModuleMap:
             if len(specifier) >= len(prefix) + len(suffix) and specifier.startswith(prefix) and specifier.endswith(suffix):
                 if best is None or len(prefix) > len(best.partition("*")[0]):
                     best, captured = pattern, specifier[len(prefix) : len(specifier) - len(suffix)]
+        return best, captured
+
+    def _raw_places(self, specifier: str, config: TsConfig) -> list[str]:
+        best, captured = self._best_pattern(specifier, config)
         places = [target.replace("*", captured, 1) for target in config.paths[best]] if best is not None else []
         if config.base_url is not None:
             places.append(posixpath.join(config.base_url, specifier))

@@ -473,15 +473,26 @@ only, `.cjs` as the last thing it tries, and nothing adds `.cts`. So `./lib` bes
 or `.mts` beside the `.ts` a TypeScript importer names is a rival to it (Vite takes the module file, tsc and esbuild the `.ts`),
 where a `.js` beside a `.ts` is still read as the build output of it. An earlier `paths` target written as a JSON file
 (`"@/x": ["a/x.json", "b/x.js"]`) is the data file esbuild and tsc both load, so the import is a package (it was unresolved),
-unless an earlier target holds anything else, or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to
-the later target) or a link to code, which stay unresolved. A directory written with a trailing slash (`./lib/`, `../lib/`), or as `.`,
+unless an earlier target holds anything else (a directory, or a link from `node_modules` to a directory of the repo, a workspace package, whose
+files both tools load), or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to the later target) or a link to
+code, which stay unresolved. Only a target WRITTEN with the extension counts: tsc reads the extension of the target. A `.json` that the specifier
+or a `*` supplies (`"@/*": ["a/*"]` with `import '@/x.json'`, or `x.json` under `baseUrl`) is a name tsc adds an extension to, so with
+`resolveJsonModule` off (it is off under `node16` unless set) it loads an `x.json.ts` beside `x.json` where esbuild loads `x.json`: that import
+is unresolved, as it was before. A link from `node_modules` to a directory of the repo (`node_modules/foo` to `packages/foo`) behind a `paths`
+target is repo code to esbuild and tsc, so it is unresolved and no longer a package, with or without a JSON target behind it. A directory
+written with a trailing slash (`./lib/`, `../lib/`), or as `.`,
 `./`, `..` or `../`, is the directory's index file to Node's require, esbuild and the compiler, and Vite (its dev server and `vite build`)
 tries the file of the directory's name first: it loads `lib.js`, `lib.mjs`, `lib.mts`, `lib.ts` or `lib.json` for `./lib/`, beside
-`lib/index.js` too, and `src.js` beside the directory `src` for `.` and `..`, and `vite build` also loads `lib.cjs`. So where such a
+`lib/index.js` too, and `src.js` beside the directory `src` for `.` and `..`, and a link to a file outside the repo counts as that file (the
+bundlers load it). `vite build` also loads `lib.cjs`, but as the last thing it tries, after the directory's index, so a `lib.cjs` beside a
+directory that has its index changes nothing (`./lib/`, `.` and `..` keep the edge) and one beside no directory is the open case. So where such a
 file is beside the directory the import is unresolved and names both files (`./lib/` beside only `lib.mjs` was `missing`, and beside
-`lib.js` and `lib/index.js` an edge to the index), and `./lib/` beside only `lib.cts` is still `missing`. A directory with only its
-index (`./lib/`, `.`, `..`) keeps its edge. A `paths` target written with a trailing slash (`"@/x": ["a/lib/"]`) is read the same way,
-with esbuild in Vite's place: it loads `a/lib.js` first where tsc takes `a/lib/index.js`. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
+`lib.js` and `lib/index.js` an edge to the index), and `./lib/` beside only `lib.cts` is still `missing`. A written `./lib.js/` is `lib.ts` to
+Vite (`.jsx` is `lib.tsx`, `.mjs` is `lib.mts`, `.cjs` is `lib.cts`), for an importer of either language, and the file itself where it exists. A
+directory with only its index (`./lib/`, `.`, `..`) keeps its edge. A `paths` target written with a trailing slash (`"@/x": ["a/lib/"]`) is read
+the same way, with esbuild in Vite's place: it loads `a/lib.js` first where tsc takes `a/lib/index.js`, but only where no earlier target holds a
+file for the path (`["b/x", "a/lib/"]` with a `b/x.js` is the edge to `b/x.js`, which both load). The reasons name a tool only for what it did:
+Node's require reads no `paths` and loads no `.ts` index, and where there is no directory the compiler and Node's require resolve nothing. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
 `require.main.exports.f()`, `new exports.C()`, `<exports.C />`, `process.mainModule.exports.f()`, `require.resolve(...)`)
 reaches the modules' own objects (this file's exports, the loader, the entry module), which ripple does not follow, so in a
 JavaScript or TypeScript file it is unresolved and never counted as outside the repo. Only a declaration of the name that gives
