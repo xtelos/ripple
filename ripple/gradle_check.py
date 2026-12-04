@@ -77,15 +77,24 @@ FRAMEWORKS AND PLUGINS, run for real on both Gradles with JDK 21 (tests/test_che
 tests/fixtures/gradle_frameworks hold what Gradle did): TestNG 7.12.0, Spock 2.4-groovy-4.0 on Groovy 4.0.27, Kotlin 2.4.21 with JUnit
 5.11.4, org.gradle.test-retry 1.6.6. The listener sees all of them, and the two Gradles give the same record. What each needed:
 - test-retry. The plugin runs the tests that failed again, each round in a test JVM of its own, and the listener reports every attempt:
-  a test that fails and then passes is a FAILURE line and a SUCCESS line, and Gradle exits 0. `settle` folds attempts of one test into its
-  last, only where the record proves they are attempts (the task's `retry.maxRetries` is above 0, every line names a different JVM, no more
-  lines than maxRetries + 1). A flaky pass is a pass, counted in `counts["flaky"]` and named in a note; a test that fails in every attempt
-  is one failure with its attempt count; `failOnPassedAfterRetry` (Gradle exits 1) is not a pass.
-- TestNG. TestNG skips a test for a SkipException and also when a data provider throws or a method it depends on is skipped, and Gradle
-  reports all of them as SKIPPED with no error and exits 0 (a `BUILD SUCCESSFUL` over a broken data provider). Gradle 9 hands the exception
-  over as `assumptionFailure`, which the init script records for a skip (`skipClass`, `skipMessage`): a `org.testng.SkipException` (the test
-  said so) and the skip of a method whose dependency was skipped are notes, any other exception is a problem that names it. Gradle 8.10.2
-  gives a skip no exception, so there every TestNG skip with no failure in the task is a problem: ripple cannot prove that nothing failed.
+  a test that fails and then passes is a FAILURE line and a SUCCESS line, and Gradle exits 0. `settle` is the one thing that removes a
+  failure from the record, and it removes one only where the record proves Gradle retried that very test and the retry passed: Gradle
+  exited 0 and the task is not `ignoreFailures`; the lines name one test (class and Gradle's name), each in a test JVM of its own, no more
+  than maxRetries + 1 of them; the LAST line passed (a plugin that reruns a whole class or parameterized method makes S,F,S and F,S,S
+  possible); the JVM that held a failed attempt closed itself before the next attempt began (Gradle ends the suites of a JVM that stopped
+  early, after a System.exit or Runtime.halt, only when the task is over, so they come after the retry round's lines); and `failFast` is
+  off (Gradle stops the task at its first failure). Every other signal of an incomplete run is read from the raw record and decides on
+  its own. A flaky pass is a pass, counted in `counts["flaky"]` and named in a note; a test that fails in every attempt is one failure
+  with its attempt count; a run Gradle failed (`failOnPassedAfterRetry`, exit 1) folds nothing and keeps its failed attempts.
+- TestNG. TestNG skips a test for a SkipException and also when a data provider throws, a method it depends on is skipped or its retry
+  analyzer retries it, and Gradle reports all of them as SKIPPED with no error and exits 0 (a `BUILD SUCCESSFUL` over a broken data
+  provider). Gradle 9 hands the exception over as `assumptionFailure`, which the init script records for a skip (`skipClass`,
+  `skipMessage`, and `skipSupers`, the superclass names it reads from the test classpath without initializing anything): a
+  `org.testng.SkipException` or a subclass of it (TestNG's `TimeBombSkipException`, a project's own) and the skip of a method whose
+  dependency was skipped are notes, any other exception is a problem. Gradle 8.10.2 gives a skip no exception, and so does Gradle 9 when
+  the test-retry plugin is applied (measured, tests/fixtures/gradle_frameworks/captures/testng-skip_with_retry-g9): there every TestNG
+  skip with no failure left in the task, after the fold, is a problem: ripple cannot prove that nothing failed. A skipped test that ran
+  again in the same JVM is named in the problem as what a retry analyzer does; ripple does not accept TestNG's own retries.
   `@Test(enabled = false)` and an empty data provider are not reported at all. A data-driven test is named `sum[0](1, 2, 3)`, the
   arguments in the parentheses, so a TestNG test's overload is never read from its name. `useTestNG { includeGroups ... }` is a narrowing
   like includeTags (a note, and it explains zero tests as tags do), and `suites '...xml'` is a note that only what the suite names runs.
@@ -169,6 +178,27 @@ if (gradle.parent == null) {
     // Gradle hands a class it cannot serialize over as a PlaceholderException that remembers the name.
     def skipClass = { TestResult r -> safe { def f = r.assumptionFailure.rawFailure; f.hasProperty('exceptionClassName') ? f.exceptionClassName : f.class.name } }
     def skipMessage = { TestResult r -> safe { r.assumptionFailure.rawFailure.message?.take(300) } }
+    // The superclass names of that exception, so `class NotHere extends SkipException` and TestNG's own `TimeBombSkipException` are told
+    // from a data provider's exception. Gradle's own process cannot load a class of the project (it hands over a PlaceholderException that
+    // knows only the name), so the class is loaded, never initialized, from the task's classpath. Only for TestNG, the one framework whose
+    // skips are read this way, and once per class and task. Empty when it does not load.
+    def supersMemo = new java.util.concurrent.ConcurrentHashMap()
+    def skipSupers = { Test task, TestResult r -> safe {
+        if (!task.options.class.simpleName.startsWith('TestNGOptions')) { return null }
+        def f = r.assumptionFailure.rawFailure
+        def name = f.hasProperty('exceptionClassName') ? f.exceptionClassName : f.class.name
+        def key = task.path + ' ' + name
+        def known = supersMemo.get(key)
+        if (known != null) { return known }
+        def names = []
+        def loader = new URLClassLoader(task.classpath.files.collect { it.toURI().toURL() } as URL[], ClassLoader.systemClassLoader.parent)
+        try {
+            def c = Class.forName(name, false, loader).superclass
+            while (c != null && names.size() < 8) { names << c.name; c = c.superclass }
+        } finally { loader.close() }
+        supersMemo.put(key, names)
+        names
+    } }
 
     gradle.allprojects { Project p ->
         p.tasks.withType(Test).configureEach { Test t ->
@@ -193,6 +223,7 @@ if (gradle.parent == null) {
                               assumed: assumed(r), executor: safe { executorOf(d) },
                               skipClass: r.resultType.name() == 'SKIPPED' ? skipClass(r) : null,
                               skipMessage: r.resultType.name() == 'SKIPPED' ? skipMessage(r) : null,
+                              skipSupers: r.resultType.name() == 'SKIPPED' ? skipSupers(t, r) : null,
                               error: r.exceptions ? why(r.exceptions[0]) : null])
                     }
                 }
@@ -209,7 +240,7 @@ if (gradle.parent == null) {
                 ss.each { s -> sets << [name: s.name, java: safe { s.java.srcDirs*.path }, classes: safe { s.output.classesDirs.files*.path }] }
             }
             def tests = p.tasks.withType(Test).collect { Test t ->
-                [name: t.name, path: t.path, enabled: t.enabled, ignoreFailures: t.ignoreFailures,
+                [name: t.name, path: t.path, enabled: t.enabled, ignoreFailures: t.ignoreFailures, failFast: safe { t.failFast },
                  scheduled: graph.hasTask(t),
                  include: safe { t.includes as List }, exclude: safe { t.excludes as List },
                  filterIncludes: safe { t.filter.includePatterns as List },
@@ -294,6 +325,7 @@ class TestTask:
     suites: tuple[str, ...] = ()  # TestNG `suites` files: only the classes and methods they name run
     retries: int = 0  # the test-retry plugin's maxRetries on this task: 0 when the plugin is not applied, or when the build did not say
     tags_only: bool = False  # the narrowing is includeTags/excludeTags (or TestNG's includeGroups/excludeGroups) and nothing else: the kinds Gradle 9 accepts as why a task ran no test
+    fail_fast: bool = False  # `failFast = true` (or `--fail-fast`): Gradle stops the task at its first failing test, so the tests after it never run
 
 
 @dataclass
@@ -326,10 +358,13 @@ class Result:
     error: str | None
     skip_class: str | None = None  # the exception behind a skip (`org.testng.SkipException`), Gradle 9 only
     skip_message: str | None = None
+    skip_supers: tuple[str, ...] = ()  # the superclass names of that exception, where the init script could load the class
     executor: str | None = None  # the test JVM it ran in (`Gradle Test Executor 2`), None when the record does not say
+    seq: int = 0  # the line of the record it came from: what happened before what
     attempts: int = 1  # how many times the test-retry plugin ran it (see `settle`)
     flaky: bool = False  # it failed in an earlier attempt and passed in the last: Gradle calls that a pass
     testng: bool = False  # run by TestNG, whose names put the ARGUMENTS of a data-driven invocation in the parentheses (`sum[0](1, 2, 3)`)
+    passed_later: bool = False  # a failed attempt that a later attempt, in another test JVM, passed and that `settle` did not fold (see there)
 
     @property
     def method(self) -> str:
@@ -362,6 +397,7 @@ class Suite:
     skipped: int
     assumed: bool
     error: str | None = None
+    seq: int = 0  # the line of the record it came from
 
 
 @dataclass
@@ -433,6 +469,7 @@ def _task(project: str, raw: dict) -> TestTask | None:
         framework=raw["framework"].removesuffix("_Decorated") if isinstance(raw.get("framework"), str) else None,  # Gradle decorates its option classes
         by=" and ".join(sorted(kinds, reverse=True)) or "tags",
         retries=_int(raw.get("retries")),
+        fail_fast=_bool(raw.get("failFast"), False),
         suites=_strings(raw.get("suites")),
         tags_only=bool(narrowing) and not other,
     )
@@ -462,7 +499,7 @@ def read_manifest(path: Path) -> Manifest:
     if len(lines) > MAX_RECORD_LINES:
         manifest.oversize = True
         lines = lines[:MAX_RECORD_LINES]
-    for line in lines:
+    for seq, line in enumerate(lines):
         try:
             raw = json.loads(line)
         except ValueError:
@@ -509,12 +546,13 @@ def read_manifest(path: Path) -> Manifest:
             if outcome in ("SUCCESS", "FAILURE", "SKIPPED"):
                 error = raw.get("error")
                 executor, skip_class, skip_message = raw.get("executor"), raw.get("skipClass"), raw.get("skipMessage")
+                supers = raw.get("skipSupers")
                 manifest.results.append(
                     Result(
                         raw["task"], raw["cls"], raw["name"], outcome, _int(raw.get("ms")), raw.get("assumed") is True,
                         error if isinstance(error, str) else None,
                         skip_class if isinstance(skip_class, str) else None, skip_message if isinstance(skip_message, str) else None,
-                        executor if isinstance(executor, str) else None,
+                        _strings(supers), executor if isinstance(executor, str) else None, seq,
                     )
                 )
             else:
@@ -536,6 +574,7 @@ def read_manifest(path: Path) -> Manifest:
                         _int(raw.get("skipped")),
                         raw.get("assumed") is True,
                         raw["error"] if isinstance(raw.get("error"), str) else None,
+                        seq,
                     )
                 )
     return manifest
@@ -919,44 +958,107 @@ _WHY_NONE = {
 }
 
 
+# TestNG's own exceptions that mean "the test said to skip it": the class itself and the one subclass TestNG ships. A project's own
+# subclasses are told by `skip_supers`, the superclass chain the init script reads from the test classpath.
+_SKIP_EXCEPTIONS = ("org.testng.SkipException", "org.testng.TimeBombSkipException")
+_JDK_PACKAGES = ("java.", "javax.", "jdk.", "sun.")
+
+
 def _testng_skip_is_deliberate(r: Result) -> bool:
-    """A TestNG skip Gradle 9 names as a `SkipException` (the test said so), or as the skip of a method whose dependency was skipped (the dependency's own skip is judged on its own)."""
-    return r.skip_class == "org.testng.SkipException" or (r.skip_class == "java.lang.Throwable" and "depends on not successfully finished methods" in (r.skip_message or ""))
+    """A TestNG skip Gradle 9 names as a `SkipException` or a subclass of it (the test said so), or as the skip of a method whose dependency was skipped (the dependency's own skip is judged on its own)."""
+    return (
+        r.skip_class in _SKIP_EXCEPTIONS
+        or "org.testng.SkipException" in r.skip_supers
+        or (r.skip_class == "java.lang.Throwable" and "depends on not successfully finished methods" in (r.skip_message or ""))
+    )
 
 
-def settle(task: TestTask, results: list[Result]) -> list[Result]:
+def _provably_not_a_skip_exception(r: Result) -> bool:
+    """The exception behind a skip is known not to be a SkipException: its superclass chain was read and lacks it, or it is a JDK class."""
+    return r.skip_class is not None and (bool(r.skip_supers) or r.skip_class.startswith(_JDK_PACKAGES))
+
+
+def _executor_closed_before(manifest: Manifest, task: str, executor: str, seq: int) -> bool:
+    """Gradle closed the test JVM `executor` (its own suite, `Gradle Test Executor N`) before the record line `seq`.
+
+    The JVM reports that suite closed itself, as its last act, when it has run everything it was given. A JVM that stopped early
+    (System.exit, Runtime.halt, a kill, failFast) never does: Gradle ends its suites for it when the whole task is over, so they
+    come AFTER the lines of every later round (measured on 9.9.1 and 8.10.2).
+    """
+    return any(s.task == task and s.level == 1 and s.name == executor and s.seq < seq for s in manifest.suites)
+
+
+def _test_names(rows: list[Result]) -> str:
+    return jc._names(list(dict.fromkeys(f"{r.cls.rpartition('.')[2].replace('$', '.')}.{r.name}" for r in rows)))
+
+
+def settle(task: TestTask, results: list[Result], manifest: Manifest, exit_code: int | None, problems: list[str]) -> list[Result]:
     """The tests of a task with the attempts of the test-retry plugin folded into one result per test: its LAST attempt.
 
     The plugin runs the tests that failed again, up to `maxRetries` times, each round in a test JVM of its own, and Gradle's listener
     reports every attempt: a test that failed and then passed is a FAILURE line and a SUCCESS line. Gradle itself calls that a pass
-    (exit 0), and ripple says the same, marked `flaky`. A test that fails in every attempt is one failure, with its attempt count.
-    Two lines are read as attempts of one test only when the task has the plugin with retries on, every line is in a JVM of its own
-    (the record names it), no more lines than the plugin allows, and either every earlier one failed and the last passed or failed, or
-    all of them passed (the plugin runs a whole parameterized method or class again when one of its tests failed): two tests that
-    share a name (dynamic tests) run in one JVM, and are never folded into each other.
+    (exit 0), and ripple says the same, marked `flaky`. This is the one thing that removes a failure from the record, so it removes
+    one only where the record proves that Gradle retried that very test and the retry passed:
+    - Gradle exited 0 and the task is not `ignoreFailures` (there Gradle's exit says nothing about a failure; and a run Gradle failed
+      keeps its failed attempts as they are, because nothing then says that a retry passed and was not some other run of the test);
+    - the lines name one test (the class and Gradle's name, which carries the parameters, the display name and the iteration), each in a
+      test JVM of its own, and there are no more than `maxRetries` + 1 of them (two tests that share a name in one JVM are never folded);
+    - the last line passed (every earlier line is replaced by it, whatever it was: a failure, a pass of a class or parameterized method
+      the plugin ran again whole, a TestNG skip of a method whose dependency failed). Every line failing is folded too, with no need for
+      the first condition, into one failure that says how often it ran: that removes no failure.
+    Folded is not accepted. Every other signal of an incomplete run is read from the raw record and decides on its own (a suite Gradle
+    ended SKIPPED, a task that failed, a TestNG skip that nothing explains), and two more are read here because the fold is what would
+    hide them: the JVM that held a failed attempt must have closed itself before the next attempt began (see `_executor_closed_before`:
+    otherwise it may have stopped early, with tests unrun), and `failFast` (Gradle stops the task at its first failure, so the round did
+    not run everything and a retry round runs only what failed). A suite that ended FAILURE with an error of its own is one more.
     """
     if task.retries <= 0:
         return results
     groups: dict[tuple[str, str], list[Result]] = {}
     for r in results:
         groups.setdefault((r.cls, r.name), []).append(r)
+    trusted = exit_code == 0 and not task.ignore_failures
     out: list[Result] = []
+    hidden: list[Result] = []  # failed attempts a fold removed
+    unclosed: list[Result] = []  # attempts a fold removed whose JVM did not close itself before the next attempt
     for rows in groups.values():
         executors = [r.executor for r in rows]
+        each_in_its_own_jvm = len(rows) > 1 and None not in executors and len(set(executors)) == len(rows)
+        last = rows[-1]
         folded = (
-            len(rows) > 1
+            each_in_its_own_jvm
             and len(rows) <= task.retries + 1
-            and None not in executors
-            and len(set(executors)) == len(rows)
-            and (
-                (all(r.outcome == "FAILURE" for r in rows[:-1]) and rows[-1].outcome in ("SUCCESS", "FAILURE"))
-                or all(r.outcome == "SUCCESS" for r in rows)  # a test the plugin ran again with the failing one (its method or class), and it passed both times
-            )
+            and ((trusted and last.outcome == "SUCCESS") or (last.outcome == "FAILURE" and all(r.outcome == "FAILURE" for r in rows[:-1])))
         )
-        if folded:
-            out.append(replace(rows[-1], attempts=len(rows), flaky=rows[0].outcome == "FAILURE" and rows[-1].outcome == "SUCCESS"))
-        else:
-            out.extend(rows)
+        if not folded:
+            for number, r in enumerate(rows):
+                again = r.outcome == "FAILURE" and each_in_its_own_jvm and any(o.outcome == "SUCCESS" for o in rows[number + 1 :])
+                out.append(replace(r, passed_later=True) if again else r)
+            continue
+        failed_before = [r for r in rows[:-1] if r.outcome == "FAILURE"]
+        out.append(replace(last, attempts=len(rows), flaky=last.outcome == "SUCCESS" and bool(failed_before)))
+        if last.outcome == "SUCCESS":
+            hidden.extend(failed_before)
+            for number, r in enumerate(rows[:-1]):
+                if r.outcome == "FAILURE" and not _executor_closed_before(manifest, task.path, r.executor or "", rows[number + 1].seq):
+                    unclosed.append(r)
+    if hidden and task.fail_fast:
+        problems.append(
+            f"{task.path} has failFast set (or --fail-fast was given): Gradle stops a test task at its first failing test, so the round that failed {_test_names(hidden)} "
+            "did not run every test and the retry round ran only what had failed: ripple cannot tell which tests never ran"
+        )
+    elif unclosed:
+        problems.append(
+            f"{task.path}: {_test_names(unclosed)} failed in {unclosed[0].executor} and passed on retry, but that test JVM was not closed by itself before the retry began "
+            "(Gradle ends the suites of a JVM that stopped early, after a System.exit or Runtime.halt, only when the task is over), so tests it had left to run may never have run"
+        )
+    if hidden:
+        stuck = [s for s in manifest.suites if s.task == task.path and s.level >= 1 and s.outcome == "FAILURE" and s.error]
+        if stuck:
+            problems.append(
+                f"{task.path}: {jc._plural(len(stuck), 'suite')} ended FAILURE with an error of {'its' if len(stuck) == 1 else 'their'} own "
+                f"({jc._names([s.name for s in stuck])}: {clip(stuck[0].error or '', 120)}), which no failed attempt explains"
+            )
     return out
 
 
@@ -970,7 +1072,7 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
     if root is None:
         if not run.timed_out:
             problems.append(f"{task.path} has no closing record: Gradle or its test JVM ended before the task finished, so the tests recorded are not all of them")
-        return settle(task, mine)
+        return settle(task, mine, manifest, run.exit_code, problems)
     counts = (
         len(mine),
         sum(r.outcome == "SUCCESS" for r in mine),
@@ -982,7 +1084,8 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
             f"{task.path}: the record holds {counts[0]} tests ({counts[1]} passed, {counts[2]} failed, {counts[3]} skipped) but Gradle counted "
             f"{root.tests} ({root.ok} passed, {root.failed} failed, {root.skipped} skipped): the record is incomplete or was altered"
         )
-    if root.outcome == "FAILURE" and root.error and not any(r.outcome == "FAILURE" for r in mine):
+    settled = settle(task, mine, manifest, run.exit_code, problems)
+    if root.outcome == "FAILURE" and root.error and not any(r.outcome == "FAILURE" for r in settled):
         problems.append(f"{task.path} failed with no failing test: {_reason(root.error)}")
     unfinished = [
         s
@@ -994,23 +1097,28 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
             f"{task.path}: Gradle ended {jc._plural(len(unfinished), 'suite')} SKIPPED without finishing it ({jc._names([s.name for s in unfinished])}): "
             "the test JVM stopped there (System.exit, Runtime.halt), so what ran after it never ran"
         )
-    unexplained = [r for r in mine if r.outcome == "SKIPPED" and not _testng_skip_is_deliberate(r)]
-    if task.framework == "TestNGOptions" and unexplained and not any(r.outcome == "FAILURE" for r in mine):
-        # TestNG ends a test SKIPPED for a SkipException, and also when its data provider throws or a method it depends on is skipped, and
-        # Gradle exits 0 for all of them. Gradle 9 hands the exception over (measured on 9.9.1), so a SkipException is told from the rest;
-        # Gradle 8.10.2 gives a skipped test no exception at all (error null), so there every skip is unexplained.
+    unexplained = [r for r in settled if r.outcome == "SKIPPED" and not _testng_skip_is_deliberate(r)]
+    if task.framework == "TestNGOptions" and unexplained and not any(r.outcome == "FAILURE" for r in settled):
+        # TestNG ends a test SKIPPED for a SkipException, and also when its data provider throws, when a method it depends on is skipped and when
+        # its retry analyzer retries it, and Gradle exits 0 for all of them. Gradle 9 hands the exception over (measured on 9.9.1) unless the
+        # test-retry plugin is applied (measured: it hands over none then), so a SkipException is told from the rest where it does; Gradle 8.10.2
+        # gives a skipped test no exception at all (error null), so there every skip is unexplained.
         names = jc._names([f"{r.cls.rpartition(chr(46))[2]}.{r.name}" for r in unexplained])
         known = [r for r in unexplained if r.skip_class]
+        again = [r for r in unexplained if any(o.cls == r.cls and o.name == r.name and o.executor == r.executor and o.seq > r.seq and o.ran for o in settled)]
+        ran_again = f" ({_test_names(again)} ran again in the same JVM afterwards, which is what a retry analyzer does)" if again else ""
         if known:
             what = "; ".join(dict.fromkeys(f"{r.skip_class.rpartition('.')[2]}: {clip(r.skip_message or '', 80)}" for r in known[:2]))
+            verdict = "is not a SkipException" if all(_provably_not_a_skip_exception(r) for r in known) else "may not be a SkipException (ripple could not read its superclasses)"
             problems.append(
-                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}) and the exception behind the skip is not a SkipException ({what}): "
-                "a data provider or a method it depends on threw, so ripple cannot prove that nothing failed (see build/reports/tests)"
+                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}) and the exception behind the skip {verdict} ({what}){ran_again}: "
+                "TestNG also skips a test when its data provider or a method it depends on throws, and when its retry analyzer retries it, so ripple cannot prove that nothing failed (see build/reports/tests)"
             )
         else:
             problems.append(
-                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}): TestNG does that for a SkipException and also when a data provider "
-                "throws or a method it depends on is skipped, and Gradle's record does not say which here, so ripple cannot prove that nothing failed (see build/reports/tests)"
+                f"{task.path}: TestNG skipped {jc._plural(len(unexplained), 'test')} ({names}){ran_again}: TestNG does that for a SkipException and also when a data provider "
+                "throws, a method it depends on is skipped or its retry analyzer retries it, and Gradle's record does not say which here "
+                "(Gradle 8.10.2 hands over no exception for a skip, and nor does Gradle 9 when the test-retry plugin is applied), so ripple cannot prove that nothing failed (see build/reports/tests)"
             )
     if task.ignore_failures:
         notes.append(f"{task.path} has ignoreFailures set: Gradle exits 0 although a test fails")
@@ -1041,7 +1149,7 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
                 f"{task.path} executed and ran no test: Gradle found none to run in it ({_WHY_NONE.get(task.framework, _WHY_NONE[None])}), "
                 "so nothing in it was checked"
             )
-    return settle(task, mine)
+    return settled
 
 
 def _check_tasks(run: Run, problems: list[str], notes: list[str]) -> list[Result]:
@@ -1309,16 +1417,16 @@ def judge(
     if run.exit_code not in (0, None) and not failing and not run.timed_out and run.started:
         tail = "; ".join(console.went_wrong[:2])
         if len(problems) == explained:
-            retried = sum(r.flaky for r in results)
-            problems.append(
-                f"gradle exited {run.exit_code} but its record shows no failing test"
-                + (f" (only {jc._plural(retried, 'test')} that failed and passed on retry)" if retried else "")
-                + (f": {tail}" if tail else "")
-            )
+            problems.append(f"gradle exited {run.exit_code} but its record shows no failing test" + (f": {tail}" if tail else ""))
         elif tail and not any(x.level == 0 and x.error for x in manifest.suites) and not any(tail[:60] in p or "There were failing tests" in p for p in problems):
             problems.append(f"gradle said: {tail}")
     if run.exit_code == 0 and failing:
-        notes.append("gradle exited 0 although tests failed (ignoreFailures or the like): the failures are real")
+        retrying = [r for r in failing if (t := manifest.task(r.task)) is not None and t.retries > 0 and not t.ignore_failures]
+        if len(retrying) == len(failing):
+            # not ignoreFailures: the test-retry plugin is on and Gradle passed the task, so a failed attempt is listed that ripple could not show was retried and passed
+            notes.append("gradle exited 0 although a test failed in the record: the test-retry plugin retried tests here, and the attempts listed as failed are ones ripple cannot show were retried and then passed")
+        else:
+            notes.append("gradle exited 0 although tests failed (ignoreFailures or the like): the failures are real")
 
     for r in results:
         counts[{"SUCCESS": "passed", "FAILURE": "failed", "SKIPPED": "skipped"}[r.outcome]] += 1
@@ -1328,6 +1436,7 @@ def judge(
             file = jc._file_of(repo, project, module, r.cls)
             ident = f"{file or r.cls}::{r.cls.rpartition('.')[2].replace('$', '.')}.{r.name}"
             again = f" (failed in all {r.attempts} attempts of the test-retry plugin)" if r.attempts > 1 else ""
+            again += " (a later run of the same test, in another test JVM, passed)" if r.passed_later else ""
             failures.append(clip(f"FAILED {ident}{again}" + (f": {' '.join(r.error.split())}" if r.error else "")))
     retried = [r for r in results if r.flaky]
     if retried:

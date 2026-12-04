@@ -87,13 +87,14 @@ def test_a_test_that_fails_in_every_attempt_is_one_failure_and_says_how_often_it
     assert "FlakyTest.bad()" in result["failures"][0] and "failed in all 3 attempts of the test-retry plugin" in result["failures"][0], result["failures"]
 
 
-def test_a_flaky_pass_that_the_build_fails_anyway_is_not_a_pass(monkeypatch, tmp_path):
-    """`failOnPassedAfterRetry = true`: Gradle exits 1 with every test passed in the end. ripple says not-a-pass and why."""
+def test_a_flaky_pass_that_the_build_fails_anyway_is_not_a_pass_and_keeps_the_failed_attempt(monkeypatch, tmp_path):
+    """`failOnPassedAfterRetry = true`: Gradle exits 1 with every test passed in the end. A run Gradle failed folds nothing (round 2 of the review): the
+    failed attempt stays a failure, with the one true thing the record says about it, that a later attempt in another JVM passed."""
     rounds = [[("flaky()", "FAILURE", "first")], [("flaky()", "SUCCESS", None)]]
     console = "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nExecution failed for task ':test'.\n> There were flaky tests\n\nBUILD FAILED in 4s\n"
     result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds), exit_code=1, console=console)
-    assert result["passed"] is False and result["counts"]["flaky"] == 1, result
-    assert any("exited 1 but its record shows no failing test (only 1 test that failed and passed on retry)" in p for p in result["problems"]), result["problems"]
+    assert result["passed"] is False and result["counts"]["flaky"] == 0 and result["counts"]["failed"] == 1, result
+    assert result["failure_count"] == 1 and "a later run of the same test, in another test JVM, passed" in result["failures"][0], result["failures"]
 
 
 def test_two_tests_with_one_name_in_one_jvm_are_never_folded_into_each_other(monkeypatch, tmp_path):
@@ -119,9 +120,156 @@ def test_attempts_are_folded_only_when_the_record_proves_they_are_retries(monkey
     assert result["passed"] is False, (why, result)
 
 
+def test_a_line_that_names_no_jvm_is_never_folded_even_when_the_other_names_one(monkeypatch, tmp_path):
+    """Rule: every line names its JVM. One line without it cannot be shown to come from another JVM than the line beside it."""
+    def rows(repo):
+        out = [init_line(), graph(repo, retries=2), attempt(CLS, "t()", "FAILURE", None, "first")]
+        out += closing(":test", CLS, E1, [("t()", "FAILURE")])
+        out += [attempt(CLS, "t()", "SUCCESS", E2)] + closing(":test", CLS, E2, [("t()", "SUCCESS")])
+        return run_end(out, ["FAILURE", "SUCCESS"])
+
+    result = verdict(monkeypatch, tmp_path, rows)
+    assert result["passed"] is False and result["counts"]["flaky"] == 0 and result["failure_count"] == 1, result
+
+
+def test_without_the_retry_plugin_a_failure_that_a_later_jvm_passed_is_left_exactly_as_before(monkeypatch, tmp_path):
+    """Rule: the plugin is on for the task. A JUnit 4 class run directly and through a suite class gives two lines in two JVMs with no retry
+    anywhere: that must read as it did before the fold existed (a failure, no word about a later run), because no retry was ever asked for."""
+    rounds = [[("t()", "FAILURE", "x")], [("t()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds, retries=0), exit_code=1)
+    assert result["passed"] is False and result["failure_count"] == 1, result
+    assert "later run" not in result["failures"][0] and result["counts"]["flaky"] == 0, result["failures"]
+
+
 def test_the_executor_of_a_test_is_what_the_record_says_and_a_record_without_it_still_reads(monkeypatch, tmp_path):
     result = verdict(monkeypatch, tmp_path, lambda repo: record(repo))
     assert result["passed"] is True and result["counts"]["flaky"] == 0, result
+
+
+# ---- what a fold of retried attempts may remove (round 1 of the review) ------------------------------------
+#
+# `settle` is the one thing that removes a failure from the record, so each rule of it is one test below, and each was a false green or a
+# false red of the first version: a failure folded into a pass where nothing proved Gradle retried that test and the retry passed.
+
+CLS = "com.acme.FlakyTest"
+E1, E2, E3 = "Gradle Test Executor 1", "Gradle Test Executor 2", "Gradle Test Executor 3"
+
+
+def closing(task: str, cls: str, executor: str, rows: list[tuple[str, str]], exec_result: str | None = None, error: str | None = None) -> list[str]:
+    """The class suite and the test JVM's suite that Gradle writes when a JVM is done: `rows` are (name, result) of what it ran."""
+    got = [r for _, r in rows]
+    outcome = exec_result or ("FAILURE" if "FAILURE" in got else "SUCCESS")
+    numbers = (len(got), got.count("SUCCESS"), got.count("FAILURE"), got.count("SKIPPED"))
+    return [suite_line(task, cls, 2, outcome, *numbers, cls), suite_line(task, executor, 1, outcome, *numbers, error=error)]
+
+
+def run_end(rows: list[str], every: list[str], task: str = ":test") -> list[str]:
+    return rows + [suite_line(task, f"Gradle Test Run {task}", 0, "FAILURE" if "FAILURE" in every else "SUCCESS", len(every), every.count("SUCCESS"), every.count("FAILURE"), every.count("SKIPPED")), task_line(task)]
+
+
+def test_a_run_gradle_failed_folds_nothing(monkeypatch, tmp_path):
+    """Rule: Gradle exited 0. Two runs of a test in two JVMs that Gradle then failed are not shown to be a retry."""
+    rounds = [[("flaky()", "FAILURE", "first")], [("flaky()", "SUCCESS", None)]]
+    for code in (1, 2):
+        result = verdict(monkeypatch, tmp_path / str(code), lambda repo: retried(repo, rounds), exit_code=code)
+        assert result["passed"] is False and result["counts"]["flaky"] == 0 and result["failure_count"] == 1, result
+
+
+def test_ignore_failures_never_makes_a_failed_attempt_a_flaky_pass(monkeypatch, tmp_path):
+    """Rule: the task is not ignoreFailures. Gradle exits 0 there whatever the tests did, so its exit proves no retry passed."""
+    rounds = [[("flaky()", "FAILURE", "first")], [("flaky()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds, ignoreFailures=True))
+    assert result["passed"] is False and result["counts"]["flaky"] == 0 and result["failure_count"] == 1, result
+    assert any("ignoreFailures" in n for n in result["notes"]) and not any("failed and then passed on retry" in n for n in result["notes"]), result["notes"]
+    assert any("gradle exited 0 although tests failed (ignoreFailures or the like)" in n for n in result["notes"]), result["notes"]
+
+
+def test_a_failed_attempt_beside_a_pass_that_was_no_retry_stays_a_failure_when_the_run_has_more_lines_than_retries_allow(monkeypatch, tmp_path):
+    """Rule: no more lines than maxRetries + 1. A test run directly and again through a suite class is not a retry of itself."""
+    rounds = [[("t()", "FAILURE", "x")], [("t()", "SUCCESS", None)], [("t()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds, retries=1))
+    assert result["passed"] is False and result["counts"]["flaky"] == 0 and result["failure_count"] == 1, result
+
+
+def test_the_last_attempt_decides_so_a_class_the_plugin_ran_again_whole_is_still_one_flaky_test(monkeypatch, tmp_path):
+    """The plugin reruns a whole parameterized method or class, so a test can be F,S,S or S,F,S across its JVMs; Gradle passes the task (finding 5)."""
+    for number, (shape, retries) in enumerate((("FSS", 3), ("SFS", 3), ("FFS", 3), ("FS", 2))):
+        rounds = [[("p(int)[1]", {"F": "FAILURE", "S": "SUCCESS"}[c], "x" if c == "F" else None)] for c in shape]
+        result = verdict(monkeypatch, tmp_path / str(number), lambda repo: retried(repo, rounds, retries=retries))
+        assert result["passed"] is True and result["counts"]["flaky"] == 1 and result["counts"]["passed"] == 1 and result["failures"] == [], (shape, result)
+        assert result["problems"] == [] and not any("the failures are real" in n for n in result["notes"]), (shape, result)
+
+
+def test_a_last_attempt_that_fails_is_a_failure_whatever_passed_before(monkeypatch, tmp_path):
+    rounds = [[("p()", "SUCCESS", None)], [("p()", "SUCCESS", None)], [("p()", "FAILURE", "late")]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds, retries=3), exit_code=1)
+    assert result["passed"] is False and result["counts"]["failed"] == 1 and result["counts"]["flaky"] == 0, result
+
+
+def test_the_note_for_a_failure_gradle_passed_does_not_say_ignore_failures_when_the_retry_plugin_is_why(monkeypatch, tmp_path):
+    """Two tests with one name in one JVM are never folded; Gradle exits 0 for the retried task (finding 5): the note must not call the failure real."""
+    rounds = [[("same()", "FAILURE", "x"), ("same()", "SUCCESS", None)], [("same()", "SUCCESS", None), ("same()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds))
+    assert result["passed"] is False and result["failure_count"] == 1, result
+    assert not any("the failures are real" in n for n in result["notes"]), result["notes"]
+    assert any("the test-retry plugin retried tests here" in n for n in result["notes"]), result["notes"]
+
+
+def record_where_the_first_jvm_never_closes(repo: Path, framework: str | None = None, extra_first: list[tuple[str, str, str | None]] | None = None) -> list[str]:
+    """What `System.exit(0)` in a JVM that already held a failed test leaves: the retry round's lines come first, Gradle ends the first JVM's suites last."""
+    options = {"framework": framework} if framework else {}
+    first = [("a()", "FAILURE", "first"), ("b()", "SUCCESS", None)] + (extra_first or [])
+    rows = [init_line(), graph(repo, retries=2, **options)]
+    rows += [attempt(CLS, n, r, E1, e) for n, r, e in first]
+    rows += [attempt(CLS, "a()", "SUCCESS", E2)]
+    rows += closing(":test", CLS, E2, [("a()", "SUCCESS")])
+    rows += closing(":test", CLS, E1, [(n, r) for n, r, _ in first])
+    return run_end(rows, [r for _, r, _ in first] + ["SUCCESS"])
+
+
+def test_a_failed_attempt_in_a_jvm_that_never_closed_itself_is_a_flaky_pass_ripple_refuses(monkeypatch, tmp_path):
+    """Rule: the JVM that held a failed attempt closed itself before the next attempt began. `@AfterAll { System.exit(0) }` after a flaky test (finding 2)."""
+    result = verdict(monkeypatch, tmp_path, record_where_the_first_jvm_never_closes)
+    assert result["passed"] is False and result["counts"]["flaky"] == 1 and result["counts"]["passed"] == 2 and result["failures"] == [], result
+    assert any("FlakyTest.a() failed in Gradle Test Executor 1 and passed on retry, but that test JVM was not closed by itself before the retry began" in p for p in result["problems"]), result["problems"]
+
+
+def test_a_failed_attempt_in_a_jvm_that_closed_itself_first_is_not_doubted(monkeypatch, tmp_path):
+    rounds = [[("a()", "FAILURE", "first"), ("b()", "SUCCESS", None)], [("a()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds))
+    assert result["passed"] is True and result["problems"] == [] and result["counts"]["flaky"] == 1, result
+
+
+def test_failfast_with_a_flaky_failure_is_refused_because_the_first_round_stopped_at_it(monkeypatch, tmp_path):
+    """Rule: failFast. Gradle stops the task at its first failing test and the retry round runs only that one (finding 3)."""
+    rounds = [[("a()", "FAILURE", "first")], [("a()", "SUCCESS", None)]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: retried(repo, rounds, failFast=True))
+    assert result["passed"] is False and result["counts"]["flaky"] == 1, result
+    assert any("failFast set (or --fail-fast was given): Gradle stops a test task at its first failing test" in p and "FlakyTest.a()" in p for p in result["problems"]), result["problems"]
+    again = verdict(monkeypatch, tmp_path / "b", lambda repo: retried(repo, rounds, failFast=False))
+    assert again["passed"] is True, again
+
+
+def test_a_suite_that_ended_failure_with_an_error_of_its_own_is_not_explained_by_a_flaky_pass(monkeypatch, tmp_path):
+    """Rule: a container that failed (or a JVM that died) decides on its own: the fold of a failed test does not cover it."""
+    def rows(repo):
+        out = [init_line(), graph(repo, retries=2), attempt(CLS, "a()", "FAILURE", E1, "first")]
+        out += closing(":test", CLS, E1, [("a()", "FAILURE")], error="Process 'Gradle Test Executor 1' finished with non-zero exit value 137")
+        out += [attempt(CLS, "a()", "SUCCESS", E2)] + closing(":test", CLS, E2, [("a()", "SUCCESS")])
+        return run_end(out, ["FAILURE", "SUCCESS"])
+
+    result = verdict(monkeypatch, tmp_path, rows)
+    assert result["passed"] is False, result
+    assert any("ended FAILURE with an error of its own" in p and "non-zero exit value 137" in p for p in result["problems"]), result["problems"]
+
+
+def test_the_listener_record_names_failfast_and_the_order_of_its_lines():
+    """What the new rules stand on, from a real capture: the graph says failFast, and a line knows its place in the record."""
+    manifest = gradle_check.read_manifest(CAPTURES / "retry-flaky-g9" / "calls" / "0.manifest")
+    assert manifest.task(":test").fail_fast is False
+    closes = [s.seq for s in manifest.suites if s.level == 1]
+    flaky = [r.seq for r in manifest.results if r.name == "flaky()"]
+    assert len(closes) == 2 and closes[0] < flaky[1] < closes[1], (closes, flaky)  # the first JVM closed itself before the retry JVM ran
 
 
 # ---- TestNG: skips Gradle cannot explain, groups and suites ----------------------------------------------
@@ -208,6 +356,109 @@ def test_zero_tests_under_a_testng_suite_file_stays_a_problem_and_does_not_blame
     assert result["passed"] is False, result
     problem = next(p for p in result["problems"] if "executed and ran no test" in p)
     assert "a TestNG suite file that names no class" in problem and "useJUnitPlatform" not in problem, problem
+
+
+def skipped_row(cls: str, name: str, executor: str, klass: str | None = None, message: str | None = None, supers: list[str] | None = None) -> str:
+    """A TestNG skip as the init script records it on Gradle 9: the exception behind it (`klass`, `message`) and its superclass names (`supers`)."""
+    row = {"event": "test", "task": ":test", "cls": cls, "name": name, "result": "SKIPPED", "ms": 0, "assumed": False, "error": None, "executor": executor}
+    if klass is not None:
+        row.update(skipClass=klass, skipMessage=message, skipSupers=supers)
+    return json.dumps(row)
+
+
+def rounds_under_testng(repo: Path, rounds: list[list[str]], results: list[list[str]], retries: int = 2, **graph_options) -> list[str]:
+    """A TestNG task whose rounds are lists of record lines (`rounds`) and the results of each (`results`): every JVM closes itself after its lines."""
+    out = [init_line(), graph(repo, framework="TestNGOptions", retries=retries, **graph_options)]
+    every: list[str] = []
+    for number, (lines_, got) in enumerate(zip(rounds, results), 1):
+        out += lines_
+        every += got
+        executor = f"Gradle Test Executor {number}"
+        out += [suite_line(":test", executor, 1, "FAILURE" if "FAILURE" in got else "SUCCESS", len(got), got.count("SUCCESS"), got.count("FAILURE"), got.count("SKIPPED"))]
+    return run_end(out, every)
+
+
+SKIP_SUPERS = ["org.testng.SkipException", "java.lang.RuntimeException", "java.lang.Exception", "java.lang.Throwable", "java.lang.Object"]
+
+
+def test_a_broken_data_provider_is_not_hidden_by_a_flaky_test_in_the_same_task(monkeypatch, tmp_path):
+    """finding 1: `DpTest.sum` is skipped for a provider that threw, `flaky` failed once and passed on retry; Gradle exits 0. The fold must not
+    take away the failure the skip rule looked at: the check reads the tests after the fold (and with test-retry applied Gradle hands over no exception)."""
+    rounds = [[skipped_row("com.acme.DpTest", "sum", E1), attempt("com.acme.FlakyTest", "flaky", "FAILURE", E1, "first")], [attempt("com.acme.FlakyTest", "flaky", "SUCCESS", E2)]]
+    results = [["SKIPPED", "FAILURE"], ["SUCCESS"]]
+    result = verdict(monkeypatch, tmp_path, lambda repo: rounds_under_testng(repo, rounds, results))
+    assert result["passed"] is False and result["counts"]["flaky"] == 1 and result["counts"]["skipped"] == 1, result
+    assert any("TestNG skipped 1 test (DpTest.sum)" in p and "Gradle 9 when the test-retry plugin is applied" in p for p in result["problems"]), result["problems"]
+
+
+def test_a_testng_dependent_skipped_in_one_jvm_and_run_in_the_retry_jvm_is_a_test_that_ran(monkeypatch, tmp_path):
+    """finding 10: `a` failed once, its dependent `b` was skipped and ran when the plugin ran both again. The skip is superseded, not unexplained."""
+    first = [attempt("com.acme.DepTest", "a", "FAILURE", E1, "first"), skipped_row("com.acme.DepTest", "b", E1)]
+    second = [attempt("com.acme.DepTest", "a", "SUCCESS", E2), attempt("com.acme.DepTest", "b", "SUCCESS", E2)]
+    result = verdict(monkeypatch, tmp_path, lambda repo: rounds_under_testng(repo, [first, second], [["FAILURE", "SKIPPED"], ["SUCCESS", "SUCCESS"]]))
+    assert result["passed"] is True and result["counts"] == {"passed": 2, "failed": 0, "errored": 0, "skipped": 0, "classes": 1, "flaky": 1}, result
+    assert not any("skipped or disabled" in n for n in result["notes"]), result["notes"]
+
+
+def test_a_testng_skip_that_no_retry_superseded_stays_unexplained_beside_a_flaky_test(monkeypatch, tmp_path):
+    first = [attempt("com.acme.DepTest", "a", "FAILURE", E1, "first"), skipped_row("com.acme.DepTest", "b", E1), skipped_row("com.acme.DpTest", "sum", E1)]
+    second = [attempt("com.acme.DepTest", "a", "SUCCESS", E2), attempt("com.acme.DepTest", "b", "SUCCESS", E2)]
+    result = verdict(monkeypatch, tmp_path, lambda repo: rounds_under_testng(repo, [first, second], [["FAILURE", "SKIPPED", "SKIPPED"], ["SUCCESS", "SUCCESS"]]))
+    assert result["passed"] is False and any("TestNG skipped 1 test (DpTest.sum)" in p for p in result["problems"]), result
+
+
+@pytest.mark.parametrize(
+    "klass, supers, deliberate",
+    [
+        ("org.testng.SkipException", None, True),
+        ("org.testng.TimeBombSkipException", None, True),  # TestNG's own subclass, named by the class alone: Gradle cannot load it
+        ("com.acme.NotHere", SKIP_SUPERS, True),  # a project's subclass, told by the superclass names the init script read
+        ("com.acme.Odd", ["java.lang.RuntimeException", "java.lang.Exception", "java.lang.Throwable", "java.lang.Object"], False),
+        ("java.lang.RuntimeException", None, False),
+        ("com.acme.Unreadable", None, False),
+    ],
+)
+def test_a_testng_skip_is_deliberate_when_its_exception_is_a_skip_exception_or_a_subclass_of_one(monkeypatch, tmp_path, klass, supers, deliberate):
+    """finding 6: the class NAME was compared with SkipException, so TimeBombSkipException and a project's own subclass read as a thrown data provider."""
+    tests = {"com.acme.S1Test": [("s", "SKIPPED")], "com.acme.GreenTest": [("a", "SUCCESS")]}
+
+    def rows(repo):
+        out = []
+        for row in under_testng(repo, tests):
+            data = json.loads(row)
+            if data.get("event") == "test" and data.get("result") == "SKIPPED":
+                data.update(skipClass=klass, skipMessage="why", skipSupers=supers)
+            out.append(json.dumps(data))
+        return out
+
+    result = verdict(monkeypatch, tmp_path, rows)
+    assert result["passed"] is deliberate, result
+    if not deliberate:
+        problem = next(p for p in result["problems"] if "TestNG skipped" in p)
+        assert "TestNG also skips a test when its data provider or a method it depends on throws, and when its retry analyzer retries it" in problem, problem
+        if klass == "com.acme.Unreadable":
+            assert "may not be a SkipException (ripple could not read its superclasses)" in problem and "is not a SkipException" not in problem, problem
+        else:
+            assert "is not a SkipException (" in problem, problem
+
+
+def test_a_testng_skip_that_ran_again_in_the_same_jvm_is_a_retry_analyzers_and_is_refused_in_true_words(monkeypatch, tmp_path):
+    """finding 6: IRetryAnalyzer. TestNG reports the failed attempt SKIPPED with the test's own exception, then runs it again in the same JVM. The record does not
+    say a retry analyzer did it, so the pass is not given, and the refusal must not claim a data provider threw."""
+    rows = [skipped_row("com.acme.FlakyTest", "flaky", E1, "java.lang.AssertionError", "first", ["java.lang.Error", "java.lang.Throwable", "java.lang.Object"]), attempt("com.acme.FlakyTest", "flaky", "SUCCESS", E1)]
+    result = verdict(monkeypatch, tmp_path, lambda repo: rounds_under_testng(repo, [rows], [["SKIPPED", "SUCCESS"]], retries=0))
+    assert result["passed"] is False, result
+    problem = next(p for p in result["problems"] if "TestNG skipped" in p)
+    assert "FlakyTest.flaky ran again in the same JVM afterwards, which is what a retry analyzer does" in problem, problem
+    assert "AssertionError: first" in problem and "data provider threw" not in problem, problem
+
+
+def test_the_words_of_the_testng_refusal_with_no_exception_say_where_gradle_hands_over_none(monkeypatch, tmp_path):
+    """finding 9: Gradle 8.10.2, and Gradle 9 with the test-retry plugin applied, give a skipped test no exception."""
+    tests = {"com.acme.DpTest": [("sum", "SKIPPED")], "com.acme.GreenTest": [("a", "SUCCESS")]}
+    result = verdict(monkeypatch, tmp_path, lambda repo: under_testng(repo, tests))
+    problem = next(p for p in result["problems"] if "TestNG skipped" in p)
+    assert "Gradle 8.10.2 hands over no exception for a skip, and nor does Gradle 9 when the test-retry plugin is applied" in problem, problem
 
 
 # ---- a JDK newer than the Gradle runs on -------------------------------------------------------------------
@@ -315,6 +566,50 @@ def test_a_version_probe_that_dies_on_a_jdk_too_new_says_so(monkeypatch, tmp_pat
     with pytest.raises(ValueError) as caught:
         checker.run_check(project(tmp_path, "shop"), timeout=60, profile=JAVA)
     assert "could not read the Gradle version" in str(caught.value) and "built for Java 25" in str(caught.value), str(caught.value)
+def keys_of(text: str, marker: str) -> set[str]:
+    """The keys of the Groovy map literal of the init script that holds `marker` (top level of the map only: a nested map, call or closure is skipped)."""
+    at = text.index(marker)
+    start = text.rindex("[", 0, at) + 1
+    depth, i, keys = 1, start, set()
+    while depth:
+        ch = text[i]
+        if ch in "'\"":
+            i = text.index(ch, i + 1)
+        elif ch in "[({":
+            depth += 1
+        elif ch in "])}":
+            depth -= 1
+        elif ch == ":" and depth == 1:
+            found = re.search(r"(?:\[|,)\s*(\w+)\s*$", text[:i])
+            if found:
+                keys.add(found.group(1))
+        i += 1
+    return keys
+
+
+def test_the_keys_the_init_script_writes_are_the_keys_the_captured_records_carry():
+    """finding 12: the replays read captures, so renaming a key in the init script (the writer) changed nothing they could see. Every key the script emits for a
+    test, a suite, a task and a task graph entry must be what the captures made by its current version carry (the ones with `skipSupers`), no more and no fewer."""
+    script = gradle_check.INIT_SCRIPT
+    wanted = {
+        "test": keys_of(script, "event: 'test'") - {"event"},
+        "suite": keys_of(script, "event: 'suite'") - {"event"},
+        "task": keys_of(script, "event: 'task'") - {"event"},
+        "graph": keys_of(script, "name: t.name, path: t.path"),
+    }
+    assert all(wanted.values()), wanted
+    seen: dict[str, set[str]] = {kind: set() for kind in wanted}
+    current = [m for m in sorted(CAPTURES.glob("*/calls/*.manifest")) if '"skipSupers"' in m.read_text()]
+    assert current, "no capture was made by the current init script: record some with tests/fixtures/gradle_frameworks/capture.py"
+    for manifest in current:
+        for line in manifest.read_text().splitlines():
+            data = json.loads(line)
+            if data["event"] == "graph":
+                seen["graph"] |= {key for project in data["projects"] for entry in project["tests"] for key in entry}
+            elif data["event"] in seen:
+                seen[data["event"]] |= set(data) - {"event"}
+    for kind in wanted:
+        assert seen[kind] == wanted[kind], (kind, sorted(seen[kind] ^ wanted[kind]))
 
 
 # ---- runs recorded from real Gradle, replayed ----------------------------------------------------------
@@ -347,9 +642,9 @@ EXPECT = {
     "retry-flaky-g9-id-com.acme.FlakyTest.flaky": (True, 1, 0, 0, 1),
     "retry-flaky_class_retry-g9": (True, 2, 0, 0, 1),
     "retry-flaky_exceeds_retries-g9": (False, 2, 1, 0, 0),
-    "retry-flaky_fail_on_passed-g8": (False, 3, 0, 0, 1),
-    "retry-flaky_fail_on_passed-g9": (False, 3, 0, 0, 1),
-    "retry-flaky_fail_on_passed-g9-id-com.acme.FlakyTest.flaky": (False, 1, 0, 0, 1),
+    "retry-flaky_fail_on_passed-g8": (False, 3, 1, 0, 0),
+    "retry-flaky_fail_on_passed-g9": (False, 3, 1, 0, 0),
+    "retry-flaky_fail_on_passed-g9-id-com.acme.FlakyTest.flaky": (False, 1, 1, 0, 0),
     "retry-flaky_parameterized-g9": (True, 3, 0, 0, 1),
     "retry-flaky_parameterized-g9-id-com.acme.ParamTest.positive": (True, 3, 0, 0, 1),
     "retry-flaky_setup_throws_once-g9": (True, 3, 0, 0, 1),
@@ -423,6 +718,45 @@ EXPECT = {
     "testng-zero_alone-g8": (False, 0, 0, 0, 0),
     "testng-zero_alone-g9": (False, 0, 0, 0, 0),
     "testng-zero_with_green-g9": (True, 3, 0, 0, 0),
+    # recorded for the second review (one capture per finding; `review-<case>-g<Gradle>`, projects under /tmp/momus-w4-gradle/cases at the time)
+    "review-e_afterall-g8": (False, 2, 0, 0, 1),
+    "review-e_afterall-g9": (False, 2, 0, 0, 1),
+    "review-e_cli-g9": (False, 2, 0, 1, 1),
+    "review-e_failfast-g8": (False, 1, 0, 1, 1),
+    "review-e_failfast-g9": (False, 2, 0, 0, 1),
+    "review-e_ng_cli-g8": (False, 2, 0, 1, 1),
+    "review-e_ng_cli-g9": (False, 2, 0, 1, 1),
+    "review-e_staticinit-g9": (False, 2, 0, 0, 1),
+    "review-j4_direct_first_filter_noignore-g9": (False, 1, 1, 0, 0),
+    "review-j4_direct_first_maxf-g8": (False, 1, 1, 0, 0),
+    "review-j4_direct_first_maxf-g9": (False, 1, 1, 0, 0),
+    "review-j_class_sfs-g8": (True, 2, 0, 0, 2),
+    "review-j_class_sfs-g9": (True, 2, 0, 0, 2),
+    "review-j_class_ssf-g9": (False, 2, 2, 0, 0),
+    "review-j_class_ssf_ignore-g9": (False, 2, 2, 0, 0),
+    "review-j_failfast-g9": (False, 1, 0, 0, 1),
+    "review-j_failfast_one-g9": (False, 1, 0, 1, 1),
+    "review-j_param_fss-g8": (True, 2, 0, 0, 2),
+    "review-j_param_fss-g9": (True, 2, 0, 0, 2),
+    "review-j_param_sfs-g9": (True, 3, 0, 0, 2),
+    "review-ng_dep_flaky_retry-g8": (True, 3, 0, 0, 1),
+    "review-ng_dep_flaky_retry-g9": (True, 3, 0, 0, 1),
+    "review-ng_dp_throws_plus_flaky-g8": (False, 1, 0, 1, 1),
+    "review-ng_dp_throws_plus_flaky-g9": (False, 1, 0, 1, 1),
+    "review-ng_dp_throws_retry_noflake-g9": (False, 2, 0, 1, 0),
+    "review-ng_retry_analyzer-g9": (False, 2, 0, 1, 0),
+    "review-ng_setup_flaky-g9": (True, 3, 0, 0, 1),
+    "review-ng_skip_subclass-g9": (True, 1, 0, 1, 0),
+    "review-ng_skip_with_retry-g8": (False, 1, 0, 1, 0),
+    "review-ng_skip_with_retry-g9": (False, 1, 0, 1, 0),
+    "review-ng_timebomb-g9": (True, 1, 0, 1, 0),
+    "review-ng_xml_two_tests_flaky-g9": (False, 5, 1, 0, 0),
+    "review-s_stepwise_retry-g9": (True, 3, 0, 0, 1),
+    "review-s_unroll_same-g9": (False, 3, 1, 0, 0),
+    "review-x_forkevery_flaky-g8": (True, 4, 0, 0, 1),
+    "review-x_forkevery_flaky-g9": (True, 4, 0, 0, 1),
+    "review-x_forks2_flaky-g8": (True, 4, 0, 0, 1),
+    "review-x_forks2_flaky-g9": (True, 4, 0, 0, 1),
 }
 
 # captures of an id that ripple refuses (before it asks Gradle to run anything), with what the refusal must say
@@ -452,8 +786,8 @@ SAYS = {
     "retry-testng_still_failing-g9": ["failed in all 3 attempts of the test-retry plugin"],
     "retry-flaky_exceeds_retries-g9": ["failed in all 2 attempts", "!failed and then passed"],
     "retry-retry_off_by_default_filter-g9": ["FlakyTest.flaky(): first attempt", "!attempts"],
-    "retry-flaky_fail_on_passed-g9": ["exited 1 but its record shows no failing test (only 1 test that failed and passed on retry)"],
-    "retry-flaky_fail_on_passed-g8": ["exited 1 but its record shows no failing test (only 1 test that failed and passed on retry)"],
+    "retry-flaky_fail_on_passed-g9": ["FlakyTest.flaky() (a later run of the same test, in another test JVM, passed): first attempt", "!failed and then passed on retry"],
+    "retry-flaky_fail_on_passed-g8": ["FlakyTest.flaky() (a later run of the same test, in another test JVM, passed): first attempt", "!failed and then passed on retry"],
     "testng-dataprovider_throws-g9": ["TestNG skipped 1 test (DpTest.sum) and the exception behind the skip is not a SkipException (RuntimeException: java.lang.RuntimeException: provider broke)"],
     "testng-dataprovider_throws-g8": ["TestNG skipped 1 test (DpTest.sum)", "Gradle's record does not say which here"],
     "testng-dataprovider_throws-g9-id-com.acme.DpTest.sum": ["TestNG skipped 1 test (DpTest.sum)", "skipped or disabled, so it did not run"],
@@ -495,6 +829,44 @@ SAYS = {
     "kotlin-plugin_missing-g9": ["Kotlin test files (src/test/kotlin)", "reads no Kotlin classes"],
     "kotlin-plugin_missing-g8": ["Kotlin test files (src/test/kotlin)"],
     "kotlin-zero_alone-g9": ["a Kotlin class with no @Test", "!useJUnitPlatform"],
+    "review-e_afterall-g9": ["ATest.a() failed in Gradle Test Executor 1 and passed on retry, but that test JVM was not closed by itself before the retry began"],
+    "review-e_afterall-g8": ["was not closed by itself before the retry began"],
+    "review-e_cli-g9": ["was not closed by itself before the retry began", "SKIPPED without finishing it"],
+    "review-e_ng_cli-g9": ["was not closed by itself before the retry began"],
+    "review-e_ng_cli-g8": ["was not closed by itself before the retry began"],
+    "review-e_staticinit-g9": ["was not closed by itself before the retry began"],
+    "review-e_failfast-g9": ["failFast set (or --fail-fast was given)", "ATest.a()"],
+    "review-e_failfast-g8": ["failFast set (or --fail-fast was given)"],
+    "review-j_failfast_one-g9": ["failFast set (or --fail-fast was given)"],
+    "review-j_failfast-g9": ["failFast set (or --fail-fast was given)"],
+    "review-j4_direct_first_maxf-g9": ["a later run of the same test, in another test JVM, passed", "gradle exited 0 although tests failed (ignoreFailures or the like)", "!failed and then passed on retry"],
+    "review-j4_direct_first_maxf-g8": ["a later run of the same test, in another test JVM, passed", "!failed and then passed on retry"],
+    "review-j4_direct_first_filter_noignore-g9": ["ACartTest.adds (a later run of the same test, in another test JVM, passed): no server", "!failed and then passed on retry"],
+    "review-j_class_sfs-g9": ["failed and then passed on retry", "!the failures are real"],
+    "review-j_class_sfs-g8": ["failed and then passed on retry", "!the failures are real"],
+    "review-j_param_fss-g9": ["ATest.p(int)[1], ATest.p(int)[2]", "!the failures are real"],
+    "review-j_param_fss-g8": ["ATest.p(int)[1], ATest.p(int)[2]", "!the failures are real"],
+    "review-j_param_sfs-g9": ["failed and then passed on retry", "!the failures are real"],
+    "review-j_class_ssf-g9": ["ATest.b(): second", "!failed and then passed on retry"],
+    "review-j_class_ssf_ignore-g9": ["ATest.b(): second", "gradle exited 0 although tests failed (ignoreFailures or the like)"],
+    "review-ng_dp_throws_plus_flaky-g9": ["TestNG skipped 1 test (DpTest.sum)", "failed and then passed on retry"],
+    "review-ng_dp_throws_plus_flaky-g8": ["TestNG skipped 1 test (DpTest.sum)", "failed and then passed on retry"],
+    "review-ng_dp_throws_retry_noflake-g9": ["TestNG skipped 1 test (DpTest.sum)"],
+    "review-ng_dep_flaky_retry-g9": ["DTest.s", "!skipped or disabled", "!TestNG skipped"],
+    "review-ng_dep_flaky_retry-g8": ["DTest.s", "!skipped or disabled", "!TestNG skipped"],
+    "review-ng_setup_flaky-g9": ["DTest.bm", "!skipped or disabled", "!TestNG skipped"],
+    "review-s_stepwise_retry-g9": ["ASpec.two", "!skipped or disabled"],
+    "review-ng_timebomb-g9": ["1 test skipped or disabled, so not run", "!TestNG skipped"],
+    "review-ng_skip_subclass-g9": ["1 test skipped or disabled, so not run", "!TestNG skipped"],
+    "review-ng_retry_analyzer-g9": ["FlakyTest.flaky ran again in the same JVM afterwards, which is what a retry analyzer does", "AssertionError: first", "!data provider threw"],
+    "review-ng_skip_with_retry-g9": ["TestNG skipped 1 test (S1Test.s)", "nor does Gradle 9 when the test-retry plugin is applied"],
+    "review-ng_skip_with_retry-g8": ["TestNG skipped 1 test (S1Test.s)", "Gradle 8.10.2 hands over no exception for a skip"],
+    "review-ng_xml_two_tests_flaky-g9": ["FlakyTest.flaky: first", "the test-retry plugin retried tests here", "!the failures are real"],
+    "review-s_unroll_same-g9": ["ASpec.same", "the test-retry plugin retried tests here", "!the failures are real"],
+    "review-x_forks2_flaky-g9": ["FlakyTest.flaky()", "!was not closed"],
+    "review-x_forks2_flaky-g8": ["FlakyTest.flaky()", "!was not closed"],
+    "review-x_forkevery_flaky-g9": ["FlakyTest.flaky()", "!was not closed"],
+    "review-x_forkevery_flaky-g8": ["FlakyTest.flaky()", "!was not closed"],
 }
 
 
@@ -564,12 +936,16 @@ def test_an_id_ripple_cannot_resolve_is_refused_with_the_reason(monkeypatch, tmp
 
 def test_the_two_gradles_say_the_same_of_every_case_recorded_on_both():
     """Where a case was recorded on 8.10.2 and on 9.9.1 the expectation is one: the listener sees the same tests on both."""
-    on8 = [n for n in EXPECT if "-g8" in n and n != "testng-skipped-g8"]
+    on8 = [n for n in EXPECT if "-g8" in n and n != "testng-skipped-g8" and not n.startswith("review-")]
     assert on8, "no case recorded on Gradle 8"
     for name in on8:
         assert EXPECT[name] == EXPECT[name.replace("-g8", "-g9")], name
     # the one difference is Gradle 9's: only it hands over the exception behind a skip, so it can tell TestNG's SkipException from a failed data provider
     assert EXPECT["testng-skipped-g8"][0] is False and EXPECT["testng-skipped-g9"][0] is True
+    # the review's captures: the verdict is one on both Gradles. The counts are not always (a failFast run stops where it stops, and a JVM that exits can lose a
+    # line to the race), so only the verdict is compared there
+    for name in (n for n in EXPECT if "-g8" in n and n.startswith("review-")):
+        assert EXPECT[name][0] == EXPECT[name.replace("-g8", "-g9")][0], name
 
 
 def test_a_failure_of_a_spock_assertion_is_one_line_and_names_the_expression(monkeypatch, tmp_path):
@@ -630,6 +1006,10 @@ LIVE = [
     "kotlin-compile_error-g9", "kotlin-disabled-g9", "kotlin-plugin_missing-g9",
     "retry-flaky-g9", "retry-flaky-g8", "retry-still_failing-g9", "retry-flaky_fail_on_passed-g9", "retry-flaky-g9-id-com.acme.FlakyTest.flaky",
     "retry-testng_flaky-g9", "retry-flaky_parameterized-g9",
+    # the review's findings, the runs whose record is the same every time (a failFast or exit race changes the counts, so those are replayed only)
+    "review-ng_dp_throws_plus_flaky-g9", "review-ng_dep_flaky_retry-g9", "review-ng_setup_flaky-g9", "review-e_afterall-g9", "review-e_afterall-g8",
+    "review-j_param_fss-g9", "review-j_class_sfs-g9", "review-j_class_sfs-g8", "review-ng_timebomb-g9", "review-ng_skip_subclass-g9",
+    "review-ng_retry_analyzer-g9", "review-ng_skip_with_retry-g9", "review-x_forks2_flaky-g9", "review-x_forkevery_flaky-g8",
 ]
 
 
