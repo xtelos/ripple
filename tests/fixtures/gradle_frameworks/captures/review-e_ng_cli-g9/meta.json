@@ -1,0 +1,22 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "2 passed, 0 failed, 1 skipped in 1 test class",
+    "problems": [
+      ":test: ATest.a failed in Gradle Test Executor 1 and passed on retry, but that test JVM was not closed by itself before the retry began (Gradle ends the suites of a JVM that stopped early, after a System.exit or Runtime.halt, only when the task is over), so tests it had left to run may never have run",
+      ":test: TestNG skipped 1 test (ATest.cli): TestNG does that for a SkipException and also when a data provider throws, a method it depends on is skipped or its retry analyzer retries it, and Gradle's record does not say which here (Gradle 8.10.2 hands over no exception for a skip, and nor does Gradle 9 when the test-retry plugin is applied), so ripple cannot prove that nothing failed (see build/repo [truncated 10 chars]"
+    ],
+    "failures": [],
+    "notes": [
+      "1 test failed and then passed on retry (the test-retry plugin; flaky): ATest.a. Gradle counts each as passed",
+      "1 test skipped or disabled, so not run"
+    ]
+  }
+}

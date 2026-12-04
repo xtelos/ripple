@@ -1,0 +1,20 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "2 passed, 0 failed, 0 skipped in 1 test class",
+    "problems": [
+      ":test: ATest.a() failed in Gradle Test Executor 1 and passed on retry, but that test JVM was not closed by itself before the retry began (Gradle ends the suites of a JVM that stopped early, after a System.exit or Runtime.halt, only when the task is over), so tests it had left to run may never have run"
+    ],
+    "failures": [],
+    "notes": [
+      "1 test failed and then passed on retry (the test-retry plugin; flaky): ATest.a(). Gradle counts each as passed"
+    ]
+  }
+}

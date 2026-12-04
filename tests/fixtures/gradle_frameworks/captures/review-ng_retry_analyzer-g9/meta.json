@@ -1,0 +1,20 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "2 passed, 0 failed, 1 skipped in 1 test class",
+    "problems": [
+      ":test: TestNG skipped 1 test (FlakyTest.flaky) and the exception behind the skip is not a SkipException (AssertionError: first) (FlakyTest.flaky ran again in the same JVM afterwards, which is what a retry analyzer does): TestNG also skips a test when its data provider or a method it depends on throws, and when its retry analyzer retries it, so ripple cannot prove that nothing failed (see build/rep [truncated 11 chars]"
+    ],
+    "failures": [],
+    "notes": [
+      "1 test skipped or disabled, so not run"
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{"event":"init","gradle":"8.10.2"}
+{"event":"graph","gradle":"8.10.2","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"failFast":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":[],"classesDirs":["@REPO@/build/classes/java/test"],"tagsIncluded":null,"tagsExcluded":null,"retries":2,"framework":"TestNGOptions_Decorated","groupsIncluded":[],"groupsExcluded":[],"suites":[]}]}],"includedBuilds":[]}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":compileTestJava","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":testClasses","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"test","task":":test","cls":"com.acme.ATest","name":"a","result":"FAILURE","ms":36,"assumed":false,"executor":"Gradle Test Executor 1","skipClass":null,"skipMessage":null,"skipSupers":null,"error":"first"}
+{"event":"test","task":":test","cls":"com.acme.ATest","name":"b","result":"SUCCESS","ms":708,"assumed":false,"executor":"Gradle Test Executor 1","skipClass":null,"skipMessage":null,"skipSupers":null,"error":null}
+{"event":"test","task":":test","cls":"com.acme.ATest","name":"a","result":"SUCCESS","ms":41,"assumed":false,"executor":"Gradle Test Executor 2","skipClass":null,"skipMessage":null,"skipSupers":null,"error":null}
+{"event":"suite","task":":test","name":"com.acme.ATest","cls":"com.acme.ATest","level":4,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":187,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle test","cls":null,"level":3,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":294,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle suite","cls":null,"level":2,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":344,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 2","cls":null,"level":1,"result":"SUCCESS","tests":1,"ok":1,"failed":0,"skipped":0,"ms":1416,"assumed":false,"error":null}
+{"event":"test","task":":test","cls":"com.acme.ATest","name":"cli","result":"SKIPPED","ms":3782,"assumed":false,"executor":"Gradle Test Executor 1","skipClass":null,"skipMessage":null,"skipSupers":null,"error":null}
+{"event":"suite","task":":test","name":"com.acme.ATest","cls":"com.acme.ATest","level":4,"result":"FAILURE","tests":3,"ok":1,"failed":1,"skipped":1,"ms":4668,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle test","cls":null,"level":3,"result":"FAILURE","tests":3,"ok":1,"failed":1,"skipped":1,"ms":4737,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle suite","cls":null,"level":2,"result":"FAILURE","tests":3,"ok":1,"failed":1,"skipped":1,"ms":4753,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 1","cls":null,"level":1,"result":"FAILURE","tests":3,"ok":1,"failed":1,"skipped":1,"ms":5612,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Run :test","cls":null,"level":0,"result":"FAILURE","tests":4,"ok":2,"failed":1,"skipped":1,"ms":7566,"assumed":false,"error":null}
+{"event":"task","path":":test","test":true,"executed":true,"skipMessage":null,"failure":null}

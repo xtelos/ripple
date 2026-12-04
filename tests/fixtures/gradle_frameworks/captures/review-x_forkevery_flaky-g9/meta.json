@@ -1,0 +1,18 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": true,
+    "summary": "4 passed, 0 failed, 0 skipped in 2 test classes",
+    "problems": [],
+    "failures": [],
+    "notes": [
+      "1 test failed and then passed on retry (the test-retry plugin; flaky): FlakyTest.flaky(). Gradle counts each as passed"
+    ]
+  }
+}

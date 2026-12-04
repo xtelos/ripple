@@ -1,0 +1,21 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "5 passed, 1 failed, 0 skipped in 2 test classes",
+    "problems": [],
+    "failures": [
+      "FAILED src/test/java/com/acme/FlakyTest.java::FlakyTest.flaky: first"
+    ],
+    "notes": [
+      ":test runs the TestNG suite file testng.xml: only the classes and methods it names run, and a test class it does not name did not",
+      "gradle exited 0 although a test failed in the record: the test-retry plugin retried tests here, and the attempts listed as failed are ones ripple cannot show were retried and then passed"
+    ]
+  }
+}

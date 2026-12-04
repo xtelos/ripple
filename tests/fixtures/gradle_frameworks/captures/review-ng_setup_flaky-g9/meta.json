@@ -1,0 +1,18 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": true,
+    "summary": "3 passed, 0 failed, 0 skipped in 1 test class",
+    "problems": [],
+    "failures": [],
+    "notes": [
+      "1 test failed and then passed on retry (the test-retry plugin; flaky): DTest.bm. Gradle counts each as passed"
+    ]
+  }
+}

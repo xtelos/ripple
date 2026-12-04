@@ -1,0 +1,20 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 0
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "3 passed, 1 failed, 0 skipped in 1 test class",
+    "problems": [],
+    "failures": [
+      "FAILED com.acme.ASpec::ASpec.same: Condition not satisfied: Flaky.n(\"t\" + i) > (i == 1 ? 1 : 0) | | | | | | | | 1 | 1 | 1 true | t1 false class com.acme.Flaky"
+    ],
+    "notes": [
+      "gradle exited 0 although a test failed in the record: the test-retry plugin retried tests here, and the attempts listed as failed are ones ripple cannot show were retried and then passed"
+    ]
+  }
+}
