@@ -1,0 +1,3 @@
+package com.acme;
+import org.junit.jupiter.api.*; import org.junit.jupiter.params.*; import org.junit.jupiter.params.provider.*; import static org.junit.jupiter.api.Assertions.*; import java.util.*; import java.util.stream.*;
+@TestMethodOrder(MethodOrderer.MethodName.class) class ATest { @Test void a() throws Exception { if (Flaky.n("f") == 1) fail("first"); } @AfterAll static void z() throws Exception { if (Flaky.n("z") == 1) { Thread.sleep(300); System.exit(0); } } }

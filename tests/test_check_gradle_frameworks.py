@@ -814,6 +814,11 @@ EXPECT = {
     "review-x_forkevery_flaky-g9": (True, 4, 0, 0, 1),
     "review-x_forks2_flaky-g8": (True, 4, 0, 0, 1),
     "review-x_forks2_flaky-g9": (True, 4, 0, 0, 1),
+    # the third review: `f2_...` is a System.exit in an @AfterAll with 2 forks and a retry (exit 0), `x_...` a javac error in an included build
+    "f2_exit_afterall_same-g8": (False, 3, 0, 0, 1),
+    "f2_exit_afterall_same-g9": (False, 3, 0, 0, 1),
+    "x_included_compile_error-g8": (False, 0, 0, 0, 0),
+    "x_included_compile_error-g9": (False, 0, 0, 0, 0),
 }
 
 # captures of an id that ripple refuses (before it asks Gradle to run anything), with what the refusal must say
@@ -915,7 +920,12 @@ SAYS = {
     "review-s_stepwise_retry-g9": ["ASpec.two", "!skipped or disabled"],
     "review-ng_timebomb-g9": ["1 test skipped or disabled, so not run", "!TestNG skipped"],
     "review-ng_skip_subclass-g9": ["1 test skipped or disabled, so not run", "!TestNG skipped"],
-    "review-ng_retry_analyzer-g9": ["FlakyTest.flaky ran again in the same JVM afterwards, which is what a retry analyzer does", "AssertionError: first", "!data provider threw"],
+    "review-ng_retry_analyzer-g9": ["FlakyTest.flaky ran again in the same JVM afterwards, which is what a retry analyzer does", "AssertionError: first", "!data provider threw", "!skipped or disabled, so not run"],
+    # two test JVMs closed before the retry, but the JVM that held the failed attempt (Executor 2, or 1 on Gradle 8) closed only after it
+    "f2_exit_afterall_same-g9": ["ATest.a() failed in Gradle Test Executor 2 and passed on retry, but that test JVM was not closed by itself before the retry began"],
+    "f2_exit_afterall_same-g8": ["ATest.a() failed in Gradle Test Executor 1 and passed on retry, but that test JVM was not closed by itself before the retry began"],
+    "x_included_compile_error-g9": ["compilation failed: Lib.java:2 incompatible types", "Execution failed for task ':lib:compileJava'"],
+    "x_included_compile_error-g8": ["compilation failed: Lib.java:2 incompatible types", "Execution failed for task ':lib:compileJava'"],
     "review-ng_skip_with_retry-g9": ["TestNG skipped 1 test (S1Test.s)", "nor does Gradle 9 when the test-retry plugin is applied"],
     "review-ng_skip_with_retry-g8": ["TestNG skipped 1 test (S1Test.s)", "Gradle 8.10.2 hands over no exception for a skip"],
     "review-ng_xml_two_tests_flaky-g9": ["FlakyTest.flaky: first", "the test-retry plugin retried tests here", "!the failures are real"],

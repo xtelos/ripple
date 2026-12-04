@@ -1676,7 +1676,7 @@ test that does not compile, skipped and ignored tests, data-driven tests (TestNG
   runs on that Java (a class file of Java 25 that an old bytecode library of a plugin cannot read, on Gradle 9.9.1) nothing is said, because
   Gradle did not stop on it. No other failure gets the sentence.
 
-`tests/test_check_gradle_frameworks.py` holds the tests: 148 captures of the real runs under `tests/fixtures/gradle_frameworks`
+`tests/test_check_gradle_frameworks.py` holds the tests: 152 captures of the real runs under `tests/fixtures/gradle_frameworks`
 (`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 52 live tests that
 run the captured projects on real Gradle and skip, with the missing coordinates, where the jars are not in the Gradle user home
 (`RIPPLE_TEST_GRADLE_HOME` and `RIPPLE_TEST_GRADLE8_HOME` filled by running those projects once online). CI's Gradle install does not

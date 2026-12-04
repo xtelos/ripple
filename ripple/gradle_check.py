@@ -92,7 +92,7 @@ tests/fixtures/gradle_frameworks hold what Gradle did): TestNG 7.12.0, Spock 2.4
   `skipMessage`, and `skipSupers`, the superclass names it reads from the test classpath without initializing anything): a
   `org.testng.SkipException` or a subclass of it (TestNG's `TimeBombSkipException`, a project's own) and the skip of a method whose
   dependency was skipped are notes, any other exception is a problem. Gradle 8.10.2 gives a skip no exception, and so does Gradle 9 when
-  the test-retry plugin is applied (measured, tests/fixtures/gradle_frameworks/captures/testng-skip_with_retry-g9): there every TestNG
+  the test-retry plugin is applied (measured, tests/fixtures/gradle_frameworks/captures/review-ng_skip_with_retry-g9 and -g8): there every TestNG
   skip with no failure left in the task, after the fold, is a problem: ripple cannot prove that nothing failed. A skipped test that ran
   again in the same JVM is named in the problem as what a retry analyzer does; ripple does not accept TestNG's own retries.
   `@Test(enabled = false)` and an empty data provider are not reported at all. A data-driven test is named `sum[0](1, 2, 3)`, the
@@ -368,6 +368,7 @@ class Result:
     attempts: int = 1  # how many times the test-retry plugin ran it (see `settle`)
     flaky: bool = False  # it failed in an earlier attempt and passed in the last: Gradle calls that a pass
     testng: bool = False  # run by TestNG, whose names put the ARGUMENTS of a data-driven invocation in the parentheses (`sum[0](1, 2, 3)`)
+    reran: bool = False  # a SKIPPED TestNG attempt that the same test ran again after, in the same JVM (a retry analyzer): it did run, so it is not "not run"
     passed_later: bool = False  # a failed attempt that a later attempt, in another test JVM, passed and that `settle` did not fold (see there)
 
     @property
@@ -780,6 +781,7 @@ _COMPILE = re.compile(r"^(?:.*[/\\])?([^/\\\s]+\.java):(\d+): error: (.*)$", re.
 _COMPILE_KOTLIN = re.compile(r"^e: (?:file://)?(?:.*[/\\])?([^/\\\s]+\.kt):(\d+):\d+ (.*)$", re.MULTILINE)
 _COMPILE_GROOVY = re.compile(r"^(?:.*[/\\])?([^/\\\s]+\.groovy): (\d+): (.*)$", re.MULTILINE)
 _WENT_WRONG = re.compile(r"^\* What went wrong:\n((?:.+\n?)+)", re.MULTILINE)
+_FAILED_TASK = re.compile(r"^Execution failed for task '([^']+)'", re.MULTILINE)
 
 
 @dataclass
@@ -787,6 +789,7 @@ class Console:
     compile_errors: list[str]
     went_wrong: list[str]  # the first line of each `What went wrong` block, and the detail under it
     wrong_text: str = ""  # the whole of every `What went wrong` block
+    failed_tasks: tuple[str, ...] = ()  # the task paths Gradle's own `Execution failed for task '...'` lines name (an included build's too)
 
 
 def read_console(text: str) -> Console:
@@ -799,6 +802,7 @@ def read_console(text: str) -> Console:
         compile_errors=list(dict.fromkeys(f"{f}:{n} {clip(msg, 120)}" for f, n, msg in (*_COMPILE.findall(text), *_COMPILE_KOTLIN.findall(text), *_COMPILE_GROOVY.findall(text)))),
         went_wrong=list(dict.fromkeys(wrong + detail)),
         wrong_text="\n".join(_WENT_WRONG.findall(text)),
+        failed_tasks=tuple(_FAILED_TASK.findall("\n".join(_WENT_WRONG.findall(text)))),
     )
 
 
@@ -1114,6 +1118,8 @@ def _check_task(task: TestTask, run: Run, problems: list[str], notes: list[str])
         names = jc._names([f"{r.cls.rpartition(chr(46))[2]}.{r.name}" for r in unexplained])
         known = [r for r in unexplained if r.skip_class]
         again = [r for r in unexplained if any(o.cls == r.cls and o.name == r.name and o.executor == r.executor and o.seq > r.seq and o.ran for o in settled)]
+        for r in again:
+            settled[settled.index(r)] = replace(r, reran=True)
         ran_again = f" ({_test_names(again)} ran again in the same JVM afterwards, which is what a retry analyzer does)" if again else ""
         if known:
             what = "; ".join(dict.fromkeys(f"{r.skip_class.rpartition('.')[2]}: {clip(r.skip_message or '', 80)}" for r in known[:2]))
@@ -1412,7 +1418,11 @@ def judge(
         )
     # a compiler's lines are read only where a compile task failed in the record, or the build never got as far as a task graph: a test that prints
     # a line shaped like one (a linter's `Broken.groovy: 9: ...` under showStandardStreams) is not a compile error
-    compile_failed = any(e.failure is not None and not e.test and "compile" in path.lower() for path, e in manifest.events.items())
+    # (the record holds task events of the root build only: Gradle's own `Execution failed for task ':lib:compileJava'` names a compile task
+    # of an included build, and counts only for a build that failed)
+    compile_failed = any(e.failure is not None and not e.test and "compile" in path.lower() for path, e in manifest.events.items()) or (
+        run.exit_code not in (0, None) and any("compile" in task.lower() for task in console.failed_tasks)
+    )
     compile_errors = console.compile_errors if compile_failed or not manifest.graph else []
     for error in compile_errors[:3]:
         problems.append(f"compilation failed: {error}")
@@ -1489,8 +1499,9 @@ def judge(
         if hint:
             problems.insert(0, hint)
     problems = list(dict.fromkeys(problems))
-    if counts["skipped"] and ran:
-        notes.append(f"{jc._plural(counts['skipped'], 'test')} skipped or disabled, so not run")
+    not_run = counts["skipped"] - sum(r.outcome == "SKIPPED" and r.reran for r in results)
+    if not_run and ran:
+        notes.append(f"{jc._plural(not_run, 'test')} skipped or disabled, so not run")
     if counts["skipped"] and not ran:
         problems.append("every test that ran was skipped, so nothing was checked")
     # Every way of not passing is a problem or a failure listed above, so that is all the formula asks (a term for each, such as
