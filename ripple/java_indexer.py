@@ -47,6 +47,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from . import java_tests
 from .model import Graph, Symbol
 from .profile import LanguageProfile
 
@@ -207,6 +208,12 @@ def ignored_directory(path: Path, profile: LanguageProfile, repo: Path) -> str |
 def module_id(file: str) -> str:
     """The id of a source file: its path with the extension, so it is never a class's id (see the top of this file)."""
     return file
+
+
+def config_files(repo: Path, sources: list[Path]) -> list[str]:
+    """The build files the test ids depend on (poms, Gradle scripts and settings, .mvn/), which the cache fingerprints too: an edit to one
+    changes which tests the build runs (java_tests.build_files)."""
+    return java_tests.build_files(repo, sources)
 
 
 # ---- small readers of tree-sitter nodes -----------------------------------------------------------------------------
@@ -1029,6 +1036,7 @@ def index_files(repo: Path, files: list[Path], skipped: list[str], profile: Lang
     resolved = JavaResolver(declarations, profile).run()
     refused = java_jdk.refusal()  # a JDK table that was needed and could not be trusted: every JDK type was unknown, say so
 
+    test_ids, tests_withheld = java_tests.collect(declarations, resolved, repo)  # which methods the build runs as tests (java_tests.py)
     symbols: dict[str, Symbol] = {}
     modules: dict[str, str] = {}
     for info in declarations.files:
@@ -1062,4 +1070,6 @@ def index_files(repo: Path, files: list[Path], skipped: list[str], profile: Lang
         external_bases=external_bases,
         external_reasons=dict(resolved.external),
         unread=[refused] if refused else [],
+        test_ids=test_ids,
+        tests_withheld=tests_withheld,
     )

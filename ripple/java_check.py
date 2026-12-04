@@ -1047,7 +1047,8 @@ def test_files(repo: Path, project: Project) -> list[str]:
 def normalize(repo: Path, tests: list[str]) -> list[str]:
     """The tests with each Java id as `impact` hands it out turned into the `file::Class.method(types)` form.
 
-    `impact` lists a JUnit test method among the callers to update (Java tests are not collected) as
+    `impact` lists a JUnit test method that the build runs under `tests` as `file.java::Class.method` (which needs no
+    lookup, see java_tests.py), and every test method among the callers by its symbol id, as
     `com.acme.shop.CartTest.addsItems()`, or `com.acme.shop.CartTest.Receipts.receiptHasTotal()` for a nested
     class, with the parameter types of the method. That id names no path, so it is looked up in the repo's own
     test sources (never under a path the caller wrote). Input that is not a string, and a path-shaped argument,

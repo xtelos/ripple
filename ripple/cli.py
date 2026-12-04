@@ -253,6 +253,12 @@ def format_impact(result: dict) -> str:
         lines.append(RUST_LIMITS)  # the lists above are not complete for Rust: this says where
     if result["more_beyond_depth"]:
         lines.append("more callers exist beyond this depth; raise --depth to see them")
+    if any(file.endswith(".java") for file in result["by_file"]) or any(".java::" in t["node_id"] for t in result["tests"]) or any(
+        e["file"].endswith(".java") for e in result.get("tests_not_listed", ())
+    ):
+        from .java_tests import JAVA_LIMITS
+
+        lines.append(JAVA_LIMITS)  # the lists above are not complete for Java: this says where
     if result["possible_missed_callers"]:
         lines.append(f"unresolved call sites with the same name ({result['possible_missed_total']}), check by hand:")
         for m in result["possible_missed_callers"]:

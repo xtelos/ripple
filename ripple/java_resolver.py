@@ -89,6 +89,11 @@ makes it safe (the repo compiles, so a call has a target and the declared types 
              not canonical (`?.Entry`, `HashMap.Entry`) is matched by its simple name, never to say False. A method no
              repo class above the receiver declares is outside the repo only if no subtype of the receiver declares it
              either.
+  implicit   The `super()` nobody wrote is a call (JLS 8.8.7): a constructor whose body starts with neither `this(...)` nor
+             `super(...)` calls the repo superclass's constructor that takes no arguments, chosen as any constructor is, and a
+             class with no constructor has one that does only that, drawn from the class's own symbol (what `new D()` calls).
+             No edge for an enum, a record, an interface or an anonymous class (the creating `new` names the constructor), and
+             none for a superclass from outside the repo; a superclass only an unread file may declare is unresolved.
   absence    A method name no repo source declares with that arity cannot run repo code, so a call of it that is
              otherwise unresolved counts as outside the repo. Off in a repo that uses Lombok, which writes methods
              no source holds. A method whose header the parser could not read (a type annotation on a varargs
@@ -174,6 +179,7 @@ IMPLICIT_RECORD_ACCESSOR = "implicit record accessor"
 IMPLICIT_ENUM_MEMBER = "implicit enum member"
 OBJECT_MEMBER = "java.lang.Object member"
 NO_REPO_METHOD = "no repo method has this name and arity"
+IMPLICIT_SUPER = "super (implicit)"
 
 
 def arguments_of(node) -> list:
@@ -1708,6 +1714,43 @@ class JavaResolver:
             return self.record(("ext", "super(...) into external base"), caller, n, "super", t)
         self.record(("ext", "super(...) into java.lang.Object"), caller, n, "super", t)
 
+    def implicit_super(self, t: JavaType, at, caller: str, unread: bool = False) -> None:
+        """The `super()` that nobody wrote (JLS 8.8.7, 8.8.9): a constructor whose body has neither `this(...)` nor `super(...)` (JDK 25 lets
+        statements come before one: any such call, anywhere in the body, means no implicit one)
+        calls the superclass's constructor that takes no arguments, and a class with no constructor has one that does only that (its
+        symbol, the class's own, is what `new D()` calls: see `constructor`). It runs before anything the constructor says, and it is a call
+        like the written one, so it is resolved like it: by `constructor`, among the constructors the subclass may call (a private one inside
+        the top-level class, a protected one from any package).
+
+        A class from outside the repo runs no repo code here (and says nothing, as the implicit call is no call the source shows), an enum
+        and a record extend Enum and Record, an anonymous class passes the arguments of its `new` to a superclass constructor that the
+        creating call already names, and an interface has no constructor. A superclass that only an unread file may declare is unresolved."""
+        if t.kind != "class" or t.dup:
+            return
+        repo_super = [x for x in self.supers_of(t) if isinstance(x, JavaType) and x.kind != "interface"]
+        if unread and (repo_super or self.unresolved_superclass(t)):  # (a body the parser could not read: it may start with the call, and which one runs is not known)
+            self.record(("unres", f"super(): ripple could not read the body of {caller}, which may call this(...) or super(...) itself"), caller, at, IMPLICIT_SUPER, t)
+        elif repo_super:
+            self.constructor(repo_super[0], [], at, IMPLICIT_SUPER, t, None, caller, protected_ok=True)
+        elif self.unresolved_superclass(t):
+            self.record(("unres", f"super(): the superclass of {t.fqn} could not be resolved"), caller, at, IMPLICIT_SUPER, t)
+
+    @staticmethod
+    def constructor_calls(body) -> str:
+        """What the body of a constructor says about `this(...)` and `super(...)`: "yes" when one is in it anywhere (JDK 25 allows statements
+        before it, so the first statement is not the only place; a comment before it changes nothing), "unread" when the parser could not read
+        some of the body (the pinned grammar turns a `super(a)` after a statement into an ERROR node and a MISSING `;`, and what it hid may be
+        such a call), else "no"."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.type in TYPE_DECLS or n.type == "class_body":
+                continue  # (a constructor of a local or anonymous class says what that class does)
+            if n.type == "explicit_constructor_invocation":
+                return "yes"
+            stack += n.named_children
+        return "unread" if body.has_error else "no"
+
     # ---- the walk -----------------------------------------------------------------------------------------------
 
     def scan(self, node, t: JavaType, m, caller: str) -> None:
@@ -1744,6 +1787,17 @@ class JavaResolver:
                 body = mm.node.child_by_field_name("body")
                 if body is not None:
                     self.scan(body, t, mm, mm.id)
+        if t.kind == "class":
+            if t.ctors:
+                for ctor in t.ctors:
+                    body = ctor.node.child_by_field_name("body") if ctor.node is not None else None
+                    if body is None or ctor.broken:
+                        continue
+                    calls = self.constructor_calls(body)
+                    if calls != "yes":
+                        self.implicit_super(t, body, ctor.id, unread=calls == "unread")  # (javac puts the call on the line of the `{`)
+            else:
+                self.implicit_super(t, t.name_node or t.node, t.fqn)  # (and, for a class with no constructor, on the line of its name)
         body = next((c for c in t.node.named_children if c.type == "class_body"), None) if t.kind in ("anon", "enumconst") else t.node.child_by_field_name("body")
         if body is None:
             return

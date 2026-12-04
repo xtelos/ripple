@@ -26,11 +26,12 @@ INSTRUCTIONS = """\
 ripple answers questions about the call graph of this repository, written in
 Python, TypeScript, JavaScript, Go, Rust, Java or a mix. Before changing a function, call impact on it to
 see what calls it (grouped by file) and which tests reach it; after the
-change, call check with the node_id of each of those tests (Go tests are collected too, as file_test.go::TestName, and Rust
-tests as file.rs::module::name; what may reach the symbol and is not in that list is under tests_not_listed with the reason (a caller
-that looks like a test but has no id check can run; a Rust test, or code only a test binary holds, with a call ripple could not resolve
-that may be the symbol; a reached function of a test binary no listed test is known to call, with the file to run; a test that reaches, by edges, a function with such a call, naming the function). @RUST_LIMITS@ TypeScript, JavaScript and Java tests are not collected yet: every
-caller of one of their symbols is listed as code).
+change, call check with the node_id of each of those tests (Go tests are collected too, as file_test.go::TestName, Rust
+tests as file.rs::module::name, and Java tests as file.java::Class.method; what may reach the symbol and is not in that list is under
+tests_not_listed with the reason (a caller that looks like a test but has no id check can run; a Rust test, or code only a test binary
+holds, with a call ripple could not resolve that may be the symbol; a reached function of a test binary no listed test is known to call,
+with the file to run; a test that reaches, by edges, a function with such a call, naming the function). @RUST_LIMITS@ TypeScript and
+JavaScript tests are not collected yet: every caller of one of their symbols is listed as code).
 A Python symbol is a full dotted path (pkg.module.Class.method), a suffix
 (Class.method) or a bare name. A TypeScript or JavaScript symbol is its file path without
 the extension, a colon and the member (src/util/math:clamp, src/cart/cart:Cart.add),
@@ -70,13 +71,20 @@ type of the repo, and every other method call is unresolved, and so is a call un
 attribute macro or beside a macro that may define names: read their reasons. In Java, a
 call a supertype from outside the repo could answer, an overload the written argument
 types do not settle, and a call through an interface from outside the repo that a repo
-class may implement are unresolved: read their reasons.
+class may implement are unresolved: read their reasons. For Java, tests_not_listed also names the tests that may reach the symbol
+through a call ripple could not resolve whose name is the symbol's or a caller's (each entry names the call; more than 40 are one
+counted line that says to run every test, and so is what a second search by name would find), and the test that reaches such a
+function by edges. @JAVA_LIMITS@
 """
 
 INSTRUCTIONS = INSTRUCTIONS.replace("@RUST_LIMITS@", RUST_LIMITS)
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 RUNS_CODE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+from .java_tests import JAVA_LIMITS  # noqa: E402
+
+INSTRUCTIONS = INSTRUCTIONS.replace("@JAVA_LIMITS@", JAVA_LIMITS)
 
 
 def build_server(repo: str, test_command: str | None = None, timeout: float = 300, lang: str = "auto") -> MCPServer:
@@ -134,15 +142,17 @@ def build_server(repo: str, test_command: str | None = None, timeout: float = 30
         description=(
             "Answer 'what breaks if I change this?': every transitive caller of a symbol up to depth "
             "hops, grouped by file, with the Python tests that reach it listed separately (each with the pytest "
-            "node_id to pass to check; so are Go tests, as file_test.go::TestName, and Rust tests, as file.rs::module::name), "
-            "and what may reach the symbol and is not in that list is listed under tests_not_listed with the reason (a caller that looks like a Go or Rust test but has no id check can run; for Rust, a test with a call ripple could not resolve that may be the symbol, a function of a test binary no listed test is known to call, and a test that reaches a function with such a call). "
+            "node_id to pass to check; so are Go tests, as file_test.go::TestName, Rust tests, as file.rs::module::name, and Java tests, as file.java::Class.method), "
+            "and what may reach the symbol and is not in that list is listed under tests_not_listed with the reason (a caller that looks like a Go, Rust or Java test but has no id check can run; for Rust, a test with a call ripple could not resolve that may be the symbol, a function of a test binary no listed test is known to call, and a test that reaches a function with such a call). "
             + RUST_LIMITS + " TypeScript tests are not collected, so their callers are listed as code. "
             "At most limit callers and limit tests are listed; truncated and omitted_callers / omitted_tests say how many more were found (decorator sites are cut too: decorations_omitted, and truncated counts them). Also lists unresolved call "
             "sites with the same name, which static analysis cannot rule out, and where a TypeScript symbol is written as a decorator (decorations, not calls), including where a caller it found is itself a decorator (decorations_of_callers: the reach continues past those sites). Follows every edge kind by default: a "
             "TypeScript component that writes <Symbol /> is affected too (it can break when the symbol changes), and a "
             "caller reached through one carries edge_kinds; pass kinds (calls, renders, renderer, implements) to follow fewer. "
             "A Go call through an interface that may dispatch to the symbol or to a caller found is listed apart, under "
-            "may_be_reached_through_interface: possible callers, never complete, not counted in affected and not followed further."
+            "may_be_reached_through_interface: possible callers, never complete, not counted in affected and not followed further. "
+            "For Java, tests_not_listed also names the tests that may reach the symbol through a call ripple could not resolve (each entry names the "
+            "call; more than 40 are one counted line that says to run every test). " + JAVA_LIMITS
         ),
     )
     def impact(symbol: str, depth: int = 5, limit: int = queries.MAX_LISTED, kinds: str = "all") -> dict:
