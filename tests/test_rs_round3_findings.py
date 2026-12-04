@@ -89,7 +89,7 @@ FINDINGS = [
     pytest.param("r3_cfg_derive_and_impl", 6, "S::default", "unresolved", "DERIVE_AND_IMPL", id="mutant derive-and-impl: a derive and an impl that cfg keeps apart"),
     pytest.param("blanket_from_into", 11, "Celsius::from", "unresolved", "STD_BLANKET_AMBIGUOUS", id="mutant std-blanket: std's reflexive From"),
     pytest.param("tostring_display", 15, "V::to_string", "unresolved", "STD_BLANKET_AMBIGUOUS", id="mutant std-blanket: std's ToString"),
-    pytest.param("underscore_imports", 14, "crate::S::hello", "unresolved", "TRAIT_NOT_VISIBLE", id="mutant trait-visible: a trait only imported as _ elsewhere"),
+    pytest.param("underscore_imports", 14, "crate::S::hello", "edge", "src/lib:<S as Hello>::hello", id="a trait imported as _ in the call's own module is in scope (cargo: the oracle's repo edge; was TRAIT_NOT_VISIBLE)"),
     # F6: attribute macros
     pytest.param(Q8, 7, "helper", "unresolved", MAKE, id="F6 a fn an attribute macro appends, in a module with a glob"),
     pytest.param(Q8, 13, "helper", "unresolved", MAKE, id="F6 the same in a block"),
