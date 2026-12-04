@@ -1045,12 +1045,23 @@ that is a proof, not a search for any way that says yes. The route starts at the
 name the trait has (its own, or one a `use ... as` of the repo gave it, `trait_names`) that certainly means the trait there, or by a `use ... as _` of it
 (which names nothing, so nothing shadows it: any one certain way is enough, in the call's scopes or in a module a glob of them goes to). Every step is certain
 or the answer is unresolved with its reason: the item or import of the name, or the glob, is under no `#[cfg]` that the call is not under (the same attribute,
-or an identical plain predicate), and so is every `mod` on the path and each of that module's ancestors; the name is one the module that writes the step can
+or an identical plain predicate), and so is every `mod` on the path and each of that module's ancestors, and a dependency's crate root: a root file that begins
+with `#![cfg(..)]` (or a `cfg_attr` that adds a `cfg`) leaves the crate empty in some builds, so from another crate it is a conditional step (`#![no_std]`,
+`#![feature(..)]`, lints and docs are not); the name is one the module that writes the step can
 read (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`), and each glob on the way can read it from its own module, which a private import behind a `pub use
 q::*;` cannot; each prefix names exactly one module; an item or import of the name in a module on the route, a private one too, ends the search there (it
 shadows that module's globs); two globs that give the name two things, or twin items of one name, are no binding; a glob of a crate outside the repo, or of an
 enum, may bring the name and is unsure; a 2015 crate on the route is unsure (its `use` paths are read by other rules); a cycle of globs or imports is unsure
-(what is in one is unsure from every start, so the walk is kept per scope and name and is linear in the size of the glob graph). A binding that exists only under
+(every question the walk asks that is in a cycle, a strongly connected set, answers unsure from whichever of them the walk begins, so the answer for a call does not
+depend on which call was asked first, and the walk is kept per scope and name and is linear in the size of the glob graph). Source ripple did not read is
+never "nothing": a `mod x;` that names no file, a file outside the walk or one the parser could not read, a module nested beyond `MAX_DEPTH`, and a `mod` whose
+`#[path]` a `cfg_attr` may set (the file ripple has is not certainly the one built) make that name unsure in the scope that declares it, whatever shadows it
+or whichever glob brings another of the name; a file the parser read with errors does the same for a name it finds nowhere; a segment of a path that is not found is
+unsure, and only the end of an import may be a name that is not in the type namespace (a function, a macro: `use f::T2;` of a function brings nothing, and
+that is nothing), when the module ripple read has it in another; an attribute macro written on a `use` may rewrite it to any import, so the scope's imports are
+unsure for a qualified path `<S as Tr>::g()` too (for `S::g()` the crate's impl taint refused it before). The root's `extern crate x as y;` names `y` in every
+module of the crate under its `#[cfg]`: with the cfg not held `y` is what the Cargo dependencies say, and where that is another crate, or two items give two
+crates, the name is unsure; an unconditional one (`extern crate self as app;`, `extern crate dep;`) is the crate it names. A binding that exists only under
 a `#[cfg]` changes nothing when it is what the name means without it (`use m::Tr;` beside a block's `#[cfg(a)] use crate::m::Tr;`, or `use p1::*;` beside
 `#[cfg(a)] use p2::*;` where both re-export `m::Tr`); with nothing else giving the name it is a name that exists only under the cfg, and the call is
 `CFG_UNKNOWN` unless it is under that cfg too. The same proof decides a trait written as a path (`<S as p::Tr>::f()`, `Tr::f(..)`: `trait_path_route`), which the
@@ -1061,7 +1072,11 @@ do a module alias under twin cfgs (`#[cfg(a)] use r1 as q; #[cfg(not(a))] use r2
 private `use` behind two globs, and a gated glob of the only way, none of which is an edge. A local item of an alias's name leaves the call unresolved
 (`TRAIT_NOT_VISIBLE`): the name means the item there. Edges the walk gives up that cargo agrees with (costs, each pinned in tests/test_rs_renamed_traits.py): a
 glob cycle beside the glob that gives the trait, two globs that give one name two things (one of them the trait), a glob of a crate outside the repo beside the one that gives
-it, twin gated re-exports beside an unconditional glob, and a gated glob of twin modules. CACHE_FORMAT -60.
+it, twin gated re-exports beside an unconditional glob, a gated glob of twin modules, an `extern crate` written in a module other than the crate root (unsure: only
+the root's are read), and a cycle of globs that holds the way (`p1` and `p2` glob each other and `p1` has `pub use m::Tr as _;`: cargo runs the impl, ripple
+answers unresolved, as it does for the ordinary `use super::*;` beside a parent's `pub use child::*;`). A reason says a `#[cfg]` is why only when a gated binding can
+be the trait (or leads on to something that may be): twin structs of the alias's name, or a gated glob that brings an unrelated name, leave `TRAIT_NOT_VISIBLE`.
+CACHE_FORMAT -60.
 An impl whose header the parser could not read whole is read as unknown everywhere (`IMPL_HEADER_UNREAD`): `impl<u8> W<[u8; 2]>` declares a parameter named
 `u8`, which tree-sitter parses as an error with no generics, so ripple read `u8` as the primitive and `W::<[u16; 2]>::f()` got an edge to a trait impl where
 the inherent function runs. As a candidate, such an impl is compared with no type arguments; in its own body every path call is refused (`Self::f()`, a type

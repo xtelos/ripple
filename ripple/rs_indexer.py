@@ -543,6 +543,8 @@ class Scope:
     glob_keys: list[frozenset] = field(default_factory=list)  # the keys of the cfgs each glob is under (empty when it is under none)
     anonymous: bool = False  # `use Trait as _`: a trait this scope has in scope without a name
     anon_uses: list[tuple] = field(default_factory=list)  # (path segments, visibility, under a #[cfg], keys) of each `use Trait as _`
+    gaps: set = field(default_factory=set)  # the names of the `mod x;` this module declares and ripple did not read (no file, a file outside the walk, a file it could not parse, nested beyond MAX_DEPTH)
+    rw_uses: list = field(default_factory=list)  # the attributes written on each `use` of this scope that may be an attribute macro: () is one that certainly is, else the bare names that may be one
     macro_calls: list[tuple[str, bool]] = field(default_factory=list)  # (last segment, path starts at std) of each macro invoked as an item or a statement
     attribute_macro: bool = False  # an attribute macro or a derive that is not the standard library's is written on an item here
     item_macros: bool = False  # a macro invoked here may generate names (set once every crate is collected: see Index.mark_macros)
@@ -574,6 +576,9 @@ class CrateCtx:
         self.root_def: Def | None = None
         self.blocks: dict[tuple[str, int], Scope] = {}  # (file, start byte of a block) -> the scope of a block that declares items
         self.externs: dict[str, tuple] | None = None
+        self.extern_base: dict[str, tuple] = {}  # the extern prelude without the root's `extern crate` items: the dependencies and the package's own library
+        self.extern_items: dict[str, list[tuple]] = {}  # alias -> [(the root's `extern crate` item, what it names)], in source order (Index.externs)
+        self.root_gated = False  # the root file begins with an inner attribute that may remove the crate's items (`#![cfg(..)]`): from another crate the crate may be empty
         self.macro_use_extern = False  # `#[macro_use] extern crate x;`: macros of a crate ripple has not read are in scope
         # the std crates a `#[macro_use] extern crate` names (`extern crate std as fake;` and a cfg or cfg_attr included): the sysroot's macros are in the
         # macro_use prelude already, so these bring in macros of another crate only where that name may not be the sysroot's (Index.macro_use_extern)
@@ -1805,6 +1810,20 @@ def inner_attrs_of(container, src: bytes, tools: frozenset) -> Attrs:
     return read_attributes([c for c in container.named_children if c.type == "inner_attribute_item"], src, tools, trust=False, shadow=BUILTIN)
 
 
+def root_may_be_empty(root, src: bytes, tools: frozenset) -> bool:
+    """Whether a crate root begins with an inner attribute that may leave the crate with none of its items in some build: a `#![cfg(..)]`, a `cfg_attr`
+    that adds one (or an attribute ripple cannot name), or one the parser reads as a shebang. `#![no_std]`, `#![feature(..)]`, lints and docs leave the items."""
+    for c in root.named_children:
+        if c.type != "inner_attribute_item":
+            continue
+        parts = attribute_parts(c, src)
+        if parts is None or parts[0] == "cfg":
+            return True
+        if parts[0] == "cfg_attr" and (parts[1] is None or any(path in ("", "cfg", "cfg_attr") for path, _ in attribute_payloads(parts[1], src))):
+            return True
+    return bool(hidden_inner_attributes(root, src, tools))
+
+
 def squash(written: str) -> str:
     """A type or an argument list written as one line with no spacing that a comment or a line break could change."""
     flat = " ".join(written.split())
@@ -1853,7 +1872,71 @@ def unresolved(why: str) -> tuple:
 
 
 NONE = ("none",)  # a certain resolution of nothing (Index.cres)
+ELSEWHERE = ("none", "elsewhere")  # nothing in the type namespace, and something of the name in another one (a function, a macro): an import of it brings nothing
 UNSURE_OTHER = ("unsure", "other")
+INF = float("inf")
+
+
+class Scc:
+    """What a recursive question that may meet itself answers, kept so that the answer does not depend on the order of the questions. A question
+    that meets itself, or meets one that is still being answered, is a cycle: every question in a cycle (a strongly connected set of the questions
+    the walk asked) answers `unsure`, from whichever of them the walk begins, and the answer of every other question is kept. (Tarjan's walk: a
+    question's number is when it was first asked, `low` the least number a question below it met.) `on_cycle` says which `unsure` a cycle answers, from
+    the questions in it (so a cycle through a cfg says it is one): it must not depend on the order they were asked in.)"""
+
+    def __init__(self, unsure: tuple, on_cycle=None) -> None:
+        self.unsure = unsure
+        self.on_cycle = on_cycle
+        self.memo: dict = {}
+        self.num: dict = {}  # question -> its number, while it is on the stack
+        self.stack: list = []
+        self.count = 0
+        self.low = INF
+
+    def begin(self, key) -> tuple:
+        """(answer, mine, outer): the answer when the question has one (kept, or a cycle); else None and what finish needs, the walk having begun it."""
+        got = self.memo.get(key)
+        if got is not None:
+            return got, 0, 0
+        seen = self.num.get(key)
+        if seen is not None:  # being answered, or answered inside a cycle that is not closed yet
+            self.low = min(self.low, seen)
+            return self.unsure, 0, 0
+        mine = self.count
+        self.count += 1
+        self.num[key] = mine
+        self.stack.append(key)
+        outer, self.low = self.low, INF
+        return None, mine, outer
+
+    def abort(self) -> None:
+        self.num.clear()
+        self.stack.clear()
+        self.low = INF
+
+    def finish(self, key, mine: int, outer: float, got: tuple) -> tuple:
+        low = self.low
+        if low < mine:  # a cycle that began below this question: it is in it, and the answer waits for the cycle's first question
+            self.low = min(outer, low)
+            return self.unsure
+        if low == mine:  # the first question of a cycle: everything above it on the stack is in the cycle
+            members = []
+            while True:
+                member = self.stack.pop()
+                self.num.pop(member, None)
+                members.append(member)
+                if member == key:
+                    break
+            answer = self.on_cycle(members) if self.on_cycle is not None else self.unsure
+            for member in members:
+                self.memo[member] = answer
+            self.low = outer
+            return answer
+        self.stack.pop()
+        self.num.pop(key, None)
+        self.memo[key] = got
+        self.low = outer
+        return got
 
 
 def _key(result: tuple) -> tuple:
@@ -1943,10 +2026,9 @@ class Index:
         self.cache: dict[tuple, list] = {}
         self.reach_cache: dict[int, list] = {}
         self.renames: dict[str, set] | None = None  # name -> the names a `use` gives to what it names (`use m::Tr as T2;`): see trait_names
-        self.cmemo: dict[tuple, tuple] = {}  # cres: (scope, name, cfg held, first) -> what the name certainly is
-        self.cbusy: set = set()
-        self.canmemo: dict[tuple, tuple] = {}  # canon: (scope, trait, cfg held) -> the ways it is in scope as `_`
-        self.canbusy: set = set()
+        self.cres_walk = Scc(UNSURE_OTHER, self.cres_cycle)  # cres: (scope, name, cfg held, first, skip, named) -> what the name certainly is
+        self.canon_walk = Scc(UNSURE_OTHER, self.canon_cycle)  # canon: (scope, trait, cfg held) -> the ways it is in scope as `_`
+        self.gates: dict[tuple, frozenset] = {}  # (id(scope), name) -> what its cfg'd items, imports and globs may be (scope_gates)
         self.cscopes: dict[int, Scope] = {}  # id -> scope, for the visibilities a result carries
         self.erroneous: set[str] = set()  # files the parser read with errors (read_repo sets it once every tree is built)
         self.unread_why: dict[int, str] = {}  # id(ctx) -> a `mod` of the crate that names no file, or a file outside the walk (read_repo)
@@ -2021,6 +2103,7 @@ class Index:
             ctx.scopes[id(m)] = scope
             if not m.path:
                 ctx.root = scope
+                ctx.root_gated = root_may_be_empty(m.node, m.src, ctx.tools)
                 # `#[prelude_import]` is E0658 without `#![feature(prelude_import)]` in the crate root (also behind `cfg_attr` and in a list), and
                 # ripple sees the attribute only on an item it parses, not in a macro body, an include!d file or a `mod` written in a block: so the
                 # gate is what is looked for, in the text of the root (comments blanked), where a syntax error cannot hide it
@@ -2030,8 +2113,12 @@ class Index:
             ctx.prelude_import = True  # no root to read the gate in
         if ctx.root is not None:
             ctx.root_def = Def("mod", "crate", (ctx.crate.root, -1), None, ctx.root, {"scope": ctx.root, "vis": PUBLIC})
+        built = {(id(c.parent), c.decl.start_byte) for c in ctx.modules if c.parent is not None and c.decl is not None}
         for m in ctx.modules:
             scope = ctx.scopes[id(m)]
+            for item in m.node.named_children:  # a `mod` declaration the tree has no module for: its file is not read (no file, outside the walk, not parsed, too deep)
+                if item.type == "mod_item" and (id(m), item.start_byte) not in built and item.child_by_field_name("name") is not None:
+                    scope.gaps.add(rs_modules._name(m.src, item.child_by_field_name("name")))
             if m.parent is not None:
                 parent = ctx.scopes[id(m.parent)]
                 scope.parent = parent
@@ -2041,6 +2128,8 @@ class Index:
                 hidden = hidden_inner_attributes(m.node, m.src, ctx.tools)
                 if declared.cfg or inner.cfg or hidden:
                     extra["cfg"] = True
+                if m.decl is not None and rs_modules.attribute_facts(m.parent.src, m.decl)[2]:
+                    extra["unread"] = True  # a `cfg_attr` may set its `#[path]`: the file ripple read is not certainly the one built
                 # the attributes the module is under, by identity: its `mod` declaration's (written in the parent's file) and its own inner ones
                 # (a file's, or an inline module's body's); the shebang-shaped inner attribute of a file has the key of its file's start
                 on_decl = cfg_attribute_keys(rs_modules._attributes(m.decl), ctx, m.parent.file, m.parent.src, ctx.tools) if m.decl is not None else (frozenset(), frozenset())
@@ -2188,6 +2277,10 @@ class Index:
                 self.macro_bodies[name].append(src[name_node.end_byte : item.end_byte])
                 scope.items[name].append(Def("macro", name, key, item, scope))
             elif t == "use_declaration":
+                if attrs.macro or attrs.trust or rw:
+                    scope.rw_uses.append(())  # an attribute macro may have rewritten the import to any other, or to several
+                elif attrs.heads:
+                    scope.rw_uses.append(tuple(attrs.heads))  # an attribute macro, unless nothing of the crate can make that name one (Index.heads_inert)
                 self.collect_use(scope, item.child_by_field_name("argument"), [], src, vis, attrs.cfg, cfg_attribute_keys(rs_modules._attributes(item), scope.crate, m.file, src, scope.crate.tools)[0] if attrs.cfg else frozenset())
             elif t == "extern_crate_declaration":
                 crate_name = name_text(src, name_node)
@@ -3087,14 +3180,15 @@ class Index:
                 out[name] = ("unknown", DEP_NOT_READ)
         if package.lib_name and ctx.crate.kind not in ("lib", "build") and package.dir in self.lib_ctx:
             out[package.lib_name] = ("crate", self.lib_ctx[package.dir])
-        for names in (ctx.root.items.values() if ctx.root is not None else ()):  # `extern crate x as y;` in the root names y everywhere
+        ctx.extern_base = dict(out)
+        for alias, names in (ctx.root.items.items() if ctx.root is not None else ()):  # `extern crate x as y;` in the root names y everywhere
             for d in names:
                 if d.kind == "extern_crate":
-                    alias = next(n for n, defs in ctx.root.items.items() if d in defs)
                     target = ("crate", ctx) if d.name == "self" else out.get(d.name.replace("-", "_"))
                     if target is None and d.name in STD_CRATES:
                         target = ("unknown", STD_NAME_REPLACED) if d.name in self.foreign_crates(ctx) else ("ext", "std|" + d.name)
                     out[alias] = target if target is not None else ("ext", "crate:" + d.name)
+                    ctx.extern_items.setdefault(alias, []).append((d, out[alias]))
         ctx.externs = out
         return out
 
@@ -3284,66 +3378,114 @@ class Index:
     # A result is (kind, x, cons, cond): kind "def" (x a Def), "crate" (x a CrateCtx, or None outside the repo), "scope" (x a Scope: `self`, `super`, a
     # crate root) or "ext" (x its name: outside the repo); cons the visibilities the binding must be visible under, as (visibility, id of the scope it is
     # declared in), which every importer and the reader check (cons_visible); cond True when it exists only under a `#[cfg]` the call is not under.
-    # NONE: certainly nothing of that name. ("unsure", cause): not known, cause "cfg" when a `#[cfg]` the call is not under is why, else "other".
+    # NONE: certainly nothing of that name, in any namespace, in what ripple read. ELSEWHERE: nothing in the type namespace and something of the name in
+    # another (a function, a constant, a macro): an import of it brings nothing here. ("unsure", cause, things): not known; cause "cfg" when a `#[cfg]`
+    # the call is not under is why, else "other"; things, for a "cfg", what the gated bindings are (ckey, or "*" for a module or a crate, whatever is
+    # beyond it), so that a cfg is named as the reason only when one of them can be the trait (cfg_involves).
     # No answer is a search for any way that says yes: a name is proven only when everything that could give it agrees, and a step ripple cannot
-    # decide (a cycle, a glob of a crate outside, two globs that give two things, a macro that may have made the name, a 2015 crate) is "unsure".
+    # decide is "unsure": a cycle, a glob of a crate outside, two globs that give two things, a 2015 crate, source it did not read (a `mod x;` that names
+    # no file, a `#[path]` a `cfg_attr` may set, a file it could not parse), an import an attribute macro may have rewritten. "Not found" is NONE
+    # only as the end of an import (a function is in the value namespace); anywhere else on a path a compiled program has the segment, so ripple not
+    # finding it is ripple not having read it: "unsure".
 
     def cres(self, s: Scope, n: str, held: frozenset, first: bool = True, skip: int | None = None, named: bool = False) -> tuple:
         """What the name `n` certainly means in the type namespace of a scope (a module or a block): its own items and imports (an item or an import
         of the name that is private shadows the globs of the scope too, so it is the answer, and `cons` says who may read it), else its globs, else
-        the scope around a block, else for the first segment of a path the extern prelude. Results are kept, cycles included: whatever is in a cycle
-        of globs or imports is "unsure" from every start, so what is kept does not depend on where the walk began. `skip` is the glob of the scope
-        whose own path is being read: its first segment is not looked up through that glob (`use dep::q::*;` asks for `dep`). `named`: the name is
-        written in a path of the program, which compiles, so no two globs give it two things and a glob that ripple cannot read adds nothing
-        that a glob it can read does not: such a glob is ignored beside one that gives the name (it is not, for the name of a trait that only
-        brings the trait into scope: two globs of one name that give two things drop it, and no program is the worse for that)."""
+        the scope around a block, else for the first segment of a path the extern prelude. The answers are kept in Scc: what is in a cycle of globs or
+        imports is "unsure" from every start, so what is kept does not depend on where the walk began. `skip` is the glob of the scope whose own path
+        is being read: its first segment is not looked up through that glob (`use dep::q::*;` asks for `dep`). `named`: the name is written in a path
+        of the program, which compiles, so no two globs give it two things and a glob that ripple cannot read adds nothing that a glob it can read
+        does not: such a glob is ignored beside one that gives the name (it is not, for the name of a trait that only brings the trait into scope:
+        two globs of one name that give two things drop it, and no program is the worse for that)."""
         key = (id(s), n, held, first, skip, named)
-        got = self.cmemo.get(key)
+        walk = self.cres_walk
+        got, mine, outer = walk.begin(key)
         if got is not None:
             return got
-        if key in self.cbusy:
-            return UNSURE_OTHER
-        self.cbusy.add(key)
+        self.cscopes[id(s)] = s
         try:
             got = self._cres(s, n, held, first, skip, named)
-        finally:
-            self.cbusy.discard(key)
-        self.cmemo[key] = got
+        except BaseException:
+            walk.abort()
+            raise
+        module = s.module_scope.module
+        if got[0] == "none" and module is not None and module.file in self.erroneous:  # a file the parser read with errors may hold the name where it cannot see it
+            got = UNSURE_OTHER
+        return walk.finish(key, mine, outer, got)
+
+    def scope_gates(self, s: Scope, n: str) -> frozenset:
+        """What the scope's own cfg'd items and imports of the name `n`, and its cfg'd globs, may be, as cfg_unsure says it: the ckey of a gated item, "*" for a
+        gated module, import or glob (whatever it reaches). The reason a cycle answers unsure, when a cfg is in it: other cfg'd things of the scope (a gated module
+        of another name) are not why the name is not known."""
+        key = (id(s), n)
+        got = self.gates.get(key)
+        if got is None:
+            things: set = set()
+            for d in s.items.get(n, ()):
+                if d.extra.get("cfg"):
+                    things.add("*" if d.kind in ("mod", "extern_crate") else self.ckey(("def", d)))
+            if any(s.use_cfg.get(n, ())) or any(s.glob_cfg):
+                things.add("*")
+            got = self.gates[key] = frozenset(things)
         return got
 
+    def cres_cycle(self, members: list) -> tuple:
+        """The answer of every cres question in a cycle: unsure, and a cfg when a scope in the cycle has one that may be the trait's way in."""
+        things = frozenset().union(*(self.scope_gates(self.cscopes[key[0]], key[1]) for key in members))
+        return ("unsure", "cfg", things) if things else UNSURE_OTHER
+
+    def canon_cycle(self, members: list) -> tuple:
+        gated = any(any(s.glob_cfg) or any(a[2] for a in s.anon_uses) for s in (self.cscopes[key[0]] for key in members))
+        return ("unsure", "cfg") if gated else UNSURE_OTHER
+
+    def uses_rewritten(self, s: Scope) -> bool:
+        """Whether an attribute macro may be written on a `use` of the scope (it may rewrite it to any other import, or to several)."""
+        return any(not heads or not self.heads_inert(s.crate, heads) for heads in s.rw_uses)
+
     def _cres(self, s: Scope, n: str, held: frozenset, first: bool, skip: int | None, named: bool) -> tuple:
+        if n in s.gaps or self.uses_rewritten(s):  # a `mod` of the name that ripple did not read, or an import an attribute macro may have rewritten to this name
+            return UNSURE_OTHER
         sure: list[tuple] = []
         gated: list[tuple] = []  # explicit bindings that exist only under a cfg the call is not under
+        elsewhere = False  # something of the name that is not in the type namespace
         for d in s.items.get(n, ()):
             if not in_namespace(d, "type"):
+                elsewhere = True
+                continue
+            if d.kind == "extern_crate":
+                r = self.cextern(s, d, held, n)
+                if r[0] == "unsure":
+                    return r
+                (gated if r[3] else sure).append((r[0], r[1], self.cons(d.extra.get("vis"), s), r[3]))
                 continue
             keys = d.extra["cfg_keys"] if d.kind == "mod" else self.type_keys(d)  # a module's are its declaration's and its file's own
             cond = bool(d.extra.get("cfg")) and not cfg_covers(keys, held)
             (gated if cond else sure).append(("def", d, self.cons(d.extra.get("vis"), s), cond))
         if sure:  # an import of the name beside an item of it brings nothing into this namespace (E0255): it is a function, a macro, a constant
-            return ("unsure", "cfg") if gated else self.cmerge(sure)
+            return self.cfg_unsure(sure, gated) if gated else self.cmerge(sure)
         for number, segs in enumerate(s.uses.get(n, ())):
-            target = self.cpath(s, segs, held)
+            target = self.cpath(s, segs, held, final_none_ok=True)
             if target[0] == "none":
+                elsewhere = True
                 continue  # it brings nothing into the type namespace (a function, say)
             if target[0] == "unsure":
                 return target
             cond = target[3] or bool(s.use_cfg[n][number]) and not cfg_covers(s.use_keys[n][number], held)
             (gated if cond else sure).append((target[0], target[1], self.cons(s.use_vis[n][number], s), cond))
         if sure:
-            return ("unsure", "cfg") if gated else self.cmerge(sure)
+            return self.cfg_unsure(sure, gated) if gated else self.cmerge(sure)
         low, glob_gated = self.cbelow(s, n, held, first, skip, named)
         gated = gated + glob_gated
         if low[0] == "unsure":
-            return ("unsure", "cfg") if gated else low
+            return self.cfg_unsure(gated, [low]) if gated else low
         if len({self.ckey(g) for g in gated}) > 1:  # twins that give two things: which is built is not known
-            return ("unsure", "cfg")
+            return self.cfg_unsure(gated)
         if low[0] == "none":
             if not gated:
-                return low
+                return ELSEWHERE if elsewhere or low == ELSEWHERE else low
             return (gated[0][0], gated[0][1], gated[0][2].union(*(g[2] for g in gated[1:])), True)  # it exists only under the cfg
         if gated and self.ckey(gated[0]) != self.ckey(low):  # a binding under a cfg changes nothing when it is what the name means without it
-            return ("unsure", "cfg")
+            return self.cfg_unsure(gated, [low])
         return (low[0], low[1], low[2].union(*(g[2] for g in gated)), low[3])
 
     def cbelow(self, s: Scope, n: str, held: frozenset, first: bool, skip: int | None, named: bool) -> tuple[tuple, list[tuple]]:
@@ -3352,14 +3494,13 @@ class Index:
         glob_sure: list[tuple] = []
         glob_gated: list[tuple] = []
         unreadable: tuple | None = None  # a glob whose module, or whose share of the name, is not known
+        elsewhere = False
         for number, segs in enumerate(s.globs):
             if number == skip:
                 continue
             target = self.cpath(s, segs, held, number)
-            if target[0] == "none":
-                continue
-            if target[0] == "unsure":
-                unreadable = unreadable or target
+            if target[0] == "none" or target[0] == "unsure":  # the path of a glob is modules, and a compiled program has each: not finding one is not having read it
+                unreadable = unreadable or (target if target[0] == "unsure" else UNSURE_OTHER)
                 continue
             module = self.cmodule(target)
             if module is None:  # a glob of an enum, or of a crate outside the repo: it may bring the name
@@ -3367,6 +3508,7 @@ class Index:
                 continue
             sub = self.cres(module, n, held, False, None, named)
             if sub[0] == "none":
+                elsewhere |= sub == ELSEWHERE
                 continue
             if sub[0] == "unsure":
                 unreadable = unreadable or sub
@@ -3388,17 +3530,79 @@ class Index:
             return self.cmerge(glob_sure), glob_gated
         if s.outer is not None:
             return self.cres(s.outer, n, held, first, None, named), glob_gated
-        return (self.cprelude(s.crate, n) if first else NONE), glob_gated
+        low = self.cprelude(s.crate, n, held) if first else NONE
+        return (ELSEWHERE if low == NONE and elsewhere else low), glob_gated
 
-    def cprelude(self, crate: CrateCtx, n: str) -> tuple:
-        """What a first segment that nothing in the scopes gives is: a crate of the repo, a crate or prelude name outside it, or nothing."""
-        extern = self.externs(crate)
-        if n in extern:
-            kind, x = extern[n]
-            return ("crate", x, frozenset(), False) if kind == "crate" and x is not None else ("ext", n, frozenset(), False)
-        if n in STD_CRATES or n in PRELUDE_TYPES or n in PRIMITIVES:
-            return ("ext", n, frozenset(), False)
-        return NONE
+    def cext(self, crate: CrateCtx, target: tuple) -> tuple:
+        """The result for what an extern prelude entry names: a crate of the repo (empty from another crate when its root may be), or outside the repo."""
+        kind, x = target
+        if kind == "crate" and x is not None:
+            return ("crate", x, frozenset(), x is not crate and x.root_gated)
+        return ("ext", x if kind == "ext" else f"unknown:{x}", frozenset(), False)
+
+    def cprelude(self, crate: CrateCtx, n: str, held: frozenset) -> tuple:
+        """What a first segment that nothing in the scopes gives is: a crate of the repo, a crate or prelude name outside it, or nothing. The root's
+        `extern crate x as y;` items name `y` in the extern prelude, under their cfgs: with the cfg not held, `y` is what the dependencies (or
+        nothing) say, and where that is another crate the name is not known."""
+        self.externs(crate)
+        items = crate.extern_items.get(n)
+        base = crate.extern_base.get(n)
+        if base is not None:
+            low = self.cext(crate, base)
+        elif n in STD_CRATES or n in PRELUDE_TYPES or n in PRIMITIVES:
+            low = ("ext", n, frozenset(), False)
+        else:
+            low = None
+        if not items:
+            return NONE if low is None else low
+        sure: list[tuple] = []
+        gated: list[tuple] = []
+        for d, target in items:
+            r = self.cext(crate, target)
+            cond = bool(d.extra.get("cfg")) and not cfg_covers(self.type_keys(d), held)
+            (gated if cond else sure).append(r)
+        if sure:
+            if len({self.ckey(r) for r in sure}) > 1:  # two crates under one name
+                return UNSURE_OTHER
+            if any(self.ckey(g) != self.ckey(sure[0]) for g in gated):
+                return self.cfg_unsure(sure, gated)
+            return sure[0]
+        if len({self.ckey(g) for g in gated}) > 1:
+            return self.cfg_unsure(gated, [low] if low is not None else [])
+        if low is not None:
+            return low if self.ckey(low) == self.ckey(gated[0]) else self.cfg_unsure(gated, [low])
+        return (gated[0][0], gated[0][1], gated[0][2], True)  # the name exists only under the cfg
+
+    def cextern(self, s: Scope, d: Def, held: frozenset, n: str) -> tuple:
+        """What the `extern crate` item `d` written in a scope names, as a result; unsure for one that is not in the crate root (ripple reads the
+        names of the root's items only)."""
+        crate = s.crate
+        if s is not crate.root:
+            return UNSURE_OTHER
+        self.externs(crate)
+        target = next((t for item, t in crate.extern_items.get(n, ()) if item is d), None)
+        if target is None:
+            return UNSURE_OTHER
+        r = self.cext(crate, target)
+        return (r[0], r[1], r[2], r[3] or bool(d.extra.get("cfg")) and not cfg_covers(self.type_keys(d), held))
+
+    def cfg_unsure(self, *groups: list) -> tuple:
+        """("unsure", "cfg", things): the bindings under a cfg (and what they differ from), as the things a cfg might be why the trait is not known (cfg_involves)."""
+        things: set = set()
+        for group in groups:
+            for r in group:
+                if r[0] == "unsure":
+                    if r[1] == "cfg":
+                        things |= set(r[2]) if len(r) > 2 else {"*"}
+                else:
+                    things.add("*" if r[0] in ("crate", "scope") or r[0] == "def" and r[1].kind == "mod" else self.ckey(r))
+        return ("unsure", "cfg", frozenset(things))
+
+    def cfg_involves(self, r: tuple, td: Def) -> bool:
+        """Whether an unsure result is a cfg that may be why `td` is not known to be there: the trait is one of the gated bindings, or one is a module or a crate."""
+        if r[0] != "unsure" or r[1] != "cfg":
+            return False
+        return len(r) < 3 or "*" in r[2] or ("def", id(td)) in r[2]
 
     def cons(self, vis, home: Scope) -> frozenset:
         if vis is None or vis == PUBLIC:
@@ -3427,24 +3631,30 @@ class Index:
 
     @staticmethod
     def cmodule(cur: tuple) -> Scope | None:
-        """The scope of the module a result is (its `#[cfg]` is in the result: the `mod` item that gave it carries its own and its file's)."""
-        if cur[0] == "def" and cur[1].kind == "mod" and not cur[1].extra.get("opaque"):
+        """The scope of the module a result is (its `#[cfg]` is in the result: the `mod` item that gave it carries its own and its file's). A module written
+        in a block, and one whose `#[path]` a `cfg_attr` may set, are not read: the file ripple has is not certainly the one built."""
+        if cur[0] == "def" and cur[1].kind == "mod" and not cur[1].extra.get("opaque") and not cur[1].extra.get("unread"):
             return cur[1].extra["scope"]
         if cur[0] == "crate" and cur[1] is not None:
             return cur[1].root
         return cur[1] if cur[0] == "scope" else None
 
-    def cpath(self, s: Scope, segs: list[str], held: frozenset, skip: int | None = None) -> tuple:
+    def cpath(self, s: Scope, segs: list[str], held: frozenset, skip: int | None = None, final_none_ok: bool = False) -> tuple:
         """What a path written in a scope certainly is, in the type namespace: each prefix names exactly one module, built wherever the call is
-        (or the answer is marked conditional), and each name is one the writing scope can read."""
+        (or the answer is marked conditional), and each name is one the writing scope can read. A segment that is not found is unsure: a compiled
+        program has it, so ripple has not read it. Only the end of an import (`final_none_ok`) may be a name that is not in the type namespace
+        (ELSEWHERE: the import is of a function, a constant, a macro) and then it is a name ripple found in another."""
         if s.crate.edition < 2018 or not segs:
             return UNSURE_OTHER
         first, i, cond = segs[0], 1, False
+        last = len(segs) - 1
         if first == "::":
             if len(segs) < 2:
-                return NONE
-            cur = self.cprelude(s.crate, segs[1])
-            if cur[0] != "crate" and cur[0] != "none" or cur[0] == "ext" and segs[1] not in self.externs(s.crate) and segs[1] not in STD_CRATES:
+                return UNSURE_OTHER
+            cur = self.cprelude(s.crate, segs[1], held)
+            if cur[0] == "unsure":
+                return cur
+            if cur[0] != "crate":
                 return UNSURE_OTHER
             i = 2
         elif first in ("crate", "$crate"):
@@ -3455,51 +3665,61 @@ class Index:
                 if segs[i] == "super":
                     module = module.parent
                     if module is None:
-                        return NONE
+                        return UNSURE_OTHER
                 i += 1
             cur = ("scope", module, frozenset(), False)
         else:
             cur = self.cres(s, first, held, True, skip, True)
-            if cur[0] in ("none", "unsure"):
+            if cur[0] == "unsure":
                 return cur
+            if cur[0] == "none":
+                return cur if final_none_ok and last == 0 and cur == ELSEWHERE else UNSURE_OTHER
         cond = cur[3]
-        for seg in segs[i:]:
-            if cur[0] == "none" or cur[0] == "unsure":
-                return cur
+        for at in range(i, len(segs)):
+            seg = segs[at]
             if cur[0] == "ext":
                 return ("ext", cur[1], frozenset(), cond)
             module = self.cmodule(cur)
             if module is None:
-                return UNSURE_OTHER  # an item of a type or a trait, an enum's variant
+                return UNSURE_OTHER  # an item of a type or a trait, an enum's variant, a module ripple did not read
             sub = self.cres(module, seg, held, False, None, True)
-            if sub[0] in ("none", "unsure"):
+            if sub[0] == "unsure":
                 return sub
+            if sub[0] == "none":
+                return sub if final_none_ok and at == last and sub == ELSEWHERE else UNSURE_OTHER
             seen = self.cons_visible(sub[2], s)
             if not seen:
-                return UNSURE_OTHER if seen is None else NONE
+                if seen is None:
+                    return UNSURE_OTHER
+                return ELSEWHERE if final_none_ok and at == last else UNSURE_OTHER  # a private name: the import is of another namespace's, if it compiles
             cond = cond or sub[3]
             cur = (sub[0], sub[1], frozenset(), cond)
-        return (cur[0], cur[1], frozenset(), cond or cur[3]) if cur[0] not in ("none", "unsure") else cur
+        return (cur[0], cur[1], frozenset(), cond or cur[3])
 
     def canon(self, s: Scope, td: Def, held: frozenset) -> tuple:
         """The ways a scope has the trait `td` in scope without a name (`use m::Tr as _;`): ("yes", {(cons, cond)}), ("unsure", cause) or NONE. Such an
         import names nothing, so nothing shadows it and any one certain way is enough: the scope's own, a module a glob of the scope goes to (the
-        imports that module can show the importing one, so `pub use m::Tr as _;`), and the scopes around a block."""
+        imports that module can show the importing one, so `pub use m::Tr as _;`), and the scopes around a block. What is in a cycle of globs is
+        unsure from every start (Scc)."""
         key = (id(s), id(td), held)
-        got = self.canmemo.get(key)
+        walk = self.canon_walk
+        got, mine, outer = walk.begin(key)
         if got is not None:
             return got
-        if key in self.canbusy:
-            return UNSURE_OTHER
-        self.canbusy.add(key)
+        self.cscopes[id(s)] = s
         try:
             got = self._canon(s, td, held)
-        finally:
-            self.canbusy.discard(key)
-        self.canmemo[key] = got
-        return got
+        except BaseException:
+            walk.abort()
+            raise
+        return walk.finish(key, mine, outer, got)
+
+    def cause_for(self, r: tuple, td: Def) -> str:
+        return "cfg" if self.cfg_involves(r, td) else "other" if r[1] == "cfg" else r[1]
 
     def _canon(self, s: Scope, td: Def, held: frozenset) -> tuple:
+        if self.uses_rewritten(s):
+            return UNSURE_OTHER
         ways: set = set()
         cause: str | None = None
         for segs, vis, under, keys in s.anon_uses:
@@ -3507,11 +3727,11 @@ class Index:
             if r[0] == "def" and r[1] is td:
                 ways.add((self.cons(vis, s), r[3] or bool(under) and not cfg_covers(keys, held)))
             elif r[0] == "unsure":
-                cause = cause or r[1]
+                cause = cause or self.cause_for(r, td)
         for number, segs in enumerate(s.globs):
             target = self.cpath(s, segs, held, number)
             if target[0] == "unsure":
-                cause = cause or target[1]
+                cause = cause or self.cause_for(target, td)
                 continue
             module = self.cmodule(target) if target[0] != "none" else None
             if module is None:
@@ -3546,7 +3766,7 @@ class Index:
         for n in self.trait_names(td):
             r = self.cres(s, n, held, True)
             if r[0] == "unsure":
-                cond |= r[1] == "cfg"
+                cond |= self.cfg_involves(r, td)
             elif r[0] == "def" and r[1] is td and self.cons_visible(r[2], s):
                 if not r[3]:
                     return None
@@ -3575,7 +3795,7 @@ class Index:
         r = self.cpath(body.scope, segs, self.call_cfg(body))
         if r[0] == "def" and r[1] is td and not r[3]:
             return None
-        return CFG_UNKNOWN if r[0] == "def" and r[1] is td or r[0] == "unsure" and r[1] == "cfg" else TRAIT_PATH_UNSURE
+        return CFG_UNKNOWN if r[0] == "def" and r[1] is td or self.cfg_involves(r, td) else TRAIT_PATH_UNSURE
 
     def resolve_path(self, s: Scope, segs: list[str], ns: str, guard: tuple = (), is_use: bool = False) -> list[tuple]:
         """What a path written in a scope is. A use path is every namespace its last segment is in."""

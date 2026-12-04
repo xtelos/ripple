@@ -459,11 +459,13 @@ def test_a_one_segment_alias_of_the_trait_keeps_its_edge_and_gives_no_false_reas
     assert result_of(make_repo, z5, caller="src/lib:v::go") == ("edge", "src/lib:<S as Tr>::g")
 
 
-def test_an_as_underscore_in_a_module_of_a_glob_cycle_keeps_its_edge(make_repo):
-    """y_cycle: `p1` and `p2` glob each other and `p1` has `pub use m::Tr as _;`; the call globs `p2`: cargo `repo-impl` both ways. One way is
-    enough for an import that names nothing, whatever else the walk meets."""
+def test_an_as_underscore_in_a_module_of_a_glob_cycle_is_unresolved(make_repo):
+    """y_cycle: `p1` and `p2` glob each other and `p1` has `pub use m::Tr as _;`; the call globs `p2`: cargo `repo-impl` both ways. A COST, not a wrong
+    answer: this kept its edge while the walk kept what it computed inside a cycle, and then the answer for a call depended on which call was asked
+    first (review round 2, finding 4). A cycle is unresolved from every start now, whatever way it holds."""
     source = IN_M_OVERRIDE + "mod p1 { pub use crate::p2::*; pub use crate::m::Tr as _; }\nmod p2 { pub use crate::p1::*; }\nuse p2::*;\n" + GO
-    assert result_of(make_repo, source) == ("edge", IMPL_EDGE)
+    kind, _ = result_of(make_repo, source)
+    assert kind == "unresolved"
 
 
 # ---- 5e. what the proof does not take on faith, though cargo agrees with the edge
@@ -573,3 +575,280 @@ def test_a_trait_behind_a_name_the_call_cannot_read_is_not_said_to_be_under_a_cf
     """The reason for a private way is the one about scope, not the cfg one."""
     kind, got = result_of(make_repo, priv("mod q { pub use crate::m::Tr as _; }\nmod p { use crate::q::*; }\nuse p::*;\n"))
     assert (kind, got) == ("unresolved", rs.TRAIT_NOT_VISIBLE)
+
+
+# ---- 6. review round 2 (cases of /tmp/momus-w4-rename2): what the proof does with source it did not read, and what it keeps from one question to the next
+#
+# Every crate below was built and run with cargo 1.99.1, with no feature and with `--features a`; the build that prints `ext-blanket` (or `oth-impl`)
+# is the one an edge would be wrong about. Each is a case where the proof used to answer an edge and now answers unresolved.
+
+DEPT = '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n[features]\na=[]\n'
+DEPL = 'pub trait Tr { fn g() -> &\'static str { "d" } }\n'
+OTHER = "impl o::Oth for S { fn g() -> &'static str { \"oth-impl\" } }\nmod o { pub trait Oth { fn g() -> &'static str; } }\n"
+VGO = "pub fn go() -> &'static str { crate::S::g() }"
+UNIX = {"src/unix.rs": "pub use extblanket::Ext as Tr;\n", "src/windows.rs": "pub use extblanket::Ext as Tr;\n"}
+RENAMED_T2 = "mod r { pub use crate::m::Tr as T2; }\nuse q::T2;\nuse r::*;\n"
+
+
+def seen_by_cargo(make_repo, tmp_path_factory, source, files=None, extra="", caller="src/lib:go"):
+    return result_of(make_repo, source, cargo=foreign(tmp_path_factory) + extra, caller=caller, files=files)
+
+
+UNREAD_MOD = {
+    # sys1: an ordinary platform module, its files exist but under names ripple does not read (`cfg_attr` paths); cargo `ext-blanket` both ways
+    "sys1 cfg_attr paths, the name beside a glob that gives the trait": (
+        IN_M_OVERRIDE + '#[cfg_attr(unix, path = "unix.rs")] #[cfg_attr(windows, path = "windows.rs")] mod sys;\nmod r { pub use crate::m::Tr; }\nuse sys::Tr;\nuse r::*;\n' + GO,
+        UNIX,
+    ),
+    # ur1, ur2: `#[cfg_attr(all(), path = ..)]` is true, the file it names is not the one ripple looks for
+    "ur1 cfg_attr(all(), path)": (
+        IN_M_OVERRIDE + '#[cfg_attr(all(), path = "q2.rs")] mod q;\nmod r { pub use crate::m::Tr; }\nuse q::Tr;\nuse r::*;\n' + GO,
+        {"src/q2.rs": "pub use extblanket::Ext as Tr;\n"},
+    ),
+    "ur2 the same by an alias": (
+        IN_M_OVERRIDE + '#[cfg_attr(all(), path = "q2.rs")] mod q;\n' + RENAMED_T2 + GO,
+        {"src/q2.rs": "pub use extblanket::Ext as T2;\n"},
+    ),
+    # ur4: the default file exists (`q.rs`), but with `a` the module is `q2.rs`: cargo `repo-impl` off, `ext-blanket` on
+    "ur4 a file that exists under the default name": (
+        IN_M_OVERRIDE + '#[cfg_attr(feature = "a", path = "q2.rs")] mod q;\n' + RENAMED_T2 + GO,
+        {"src/q.rs": "pub use crate::m::Tr as T2;\n", "src/q2.rs": "pub use extblanket::Ext as T2;\n"},
+    ),
+    # sys4, sys5: the unread module has a struct of the name, which shadows the glob's trait
+    "sys4 the module holds a struct of the own name": (
+        IN_M_OVERRIDE + '#[cfg_attr(unix, path = "unix.rs")] mod sys;\nmod r { pub use crate::m::Tr; }\nuse sys::Tr;\nuse r::*;\n' + GO,
+        {"src/unix.rs": "pub struct Tr;\n"},
+    ),
+    "sys5 the same by an alias": (
+        IN_M_OVERRIDE + '#[cfg_attr(unix, path = "unix.rs")] mod sys;\nmod r { pub use crate::m::Tr as T2; }\nuse sys::T2;\nuse r::*;\n' + GO,
+        {"src/unix.rs": "pub struct T2;\n"},
+    ),
+    # ur5: the module's own name is shadowed by a glob's module of the name: the own (unread) one wins
+    "ur5 the unread module beside a glob's module of its name": (
+        IN_M_OVERRIDE + '#[cfg_attr(all(), path = "q2.rs")] mod q;\nmod r { pub mod q { pub use crate::m::Tr as T2; } }\nuse r::*;\nuse q::T2;\n' + GO,
+        {"src/q2.rs": "pub use extblanket::Ext as T2;\n"},
+    ),
+    # pe4: a `#[path]` with an escape in its string, which ripple reads as written
+    "pe4 an escape in the path": (
+        IN_M_OVERRIDE + '#[path = "q\\x32.rs"] mod q;\n' + RENAMED_T2 + GO,
+        {"src/q2.rs": "pub use extblanket::Ext as T2;\n"},
+    ),
+    # pe5: a `#[path]` that names a file outside the tree ripple walks (here one that is not there at all)
+    "pe5 a path outside the tree": (IN_M_OVERRIDE + '#[path = "../../shared_q.rs"] mod q;\n' + RENAMED_T2 + GO, {}),
+    # a module that ripple reads from a file that no `mod` it can follow names, as a plain `mod q;` with no file
+    "a mod that names no file": (IN_M_OVERRIDE + "mod q;\n" + RENAMED_T2 + GO, {}),
+}
+
+
+@pytest.mark.parametrize("source, files", list(UNREAD_MOD.values()), ids=list(UNREAD_MOD))
+def test_a_step_through_a_module_ripple_did_not_read_is_unknown_not_nothing(make_repo, tmp_path_factory, source, files):
+    """The import of a module that ripple could not read is not "an import that brings nothing": the glob beside it must not win the name."""
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files)
+    assert kind == "unresolved", got
+
+
+def test_an_unread_module_of_the_name_makes_a_qualified_trait_path_unknown(make_repo, tmp_path_factory):
+    """ur6: `<S as Tr>::g()` with `use r::*;` (a module `q` there has `Tr`) and `use q::Tr;` of the own module `q`, which is `q2.rs` (`pub use crate::o::Oth
+    as Tr;`): cargo `oth-impl` both ways, the edge to `m::Tr` is wrong."""
+    source = (
+        IN_M_OVERRIDE + OTHER + '#[cfg_attr(all(), path = "q2.rs")] mod q;\nmod r { pub mod q { pub use crate::m::Tr; } }\nuse r::*;\nuse q::Tr;\n'
+        "pub fn go() -> &'static str { <S as Tr>::g() }\n"
+    )
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, {"src/q2.rs": "pub use crate::o::Oth as Tr;\n"})
+    assert kind == "unresolved", got
+
+
+def test_an_unread_module_of_a_dependency_makes_the_path_through_it_unknown(make_repo, tmp_path_factory):
+    """pe9: the path is `dep2::sys::T2` and `sys` is `unix.rs` of the dependency under a `cfg_attr` path: cargo `ext-blanket` both ways."""
+    files = {
+        "dep2/Cargo.toml": DEPT.replace('"dep"', '"dep2"'),
+        "dep2/src/lib.rs": '#[cfg_attr(unix, path = "unix.rs")] pub mod sys;\n',
+        "dep2/src/unix.rs": "pub use extblanket::Ext as T2;\n",
+    }
+    source = IN_M_OVERRIDE + "mod r { pub use crate::m::Tr as T2; }\nuse dep2::sys::T2;\nuse r::*;\n" + GO
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files, extra='dep2 = { path = "dep2" }\n')
+    assert kind == "unresolved", got
+
+
+def test_an_import_of_a_function_still_leaves_the_glob_to_give_the_trait(make_repo):
+    """pe11: `use f::T2;` names a function (the value namespace), every module is read and the name is found there: it brings nothing into the type
+    namespace, and `use r::*;` gives `T2`: cargo `repo-impl` both ways. The unread-module rule must not lose this edge."""
+    source = IN_M_OVERRIDE + "mod f { pub fn T2() {} }\nmod r { pub use crate::m::Tr as T2; }\nuse f::T2;\nuse r::*;\n" + GO
+    assert result_of(make_repo, source) == ("edge", IMPL_EDGE)
+
+
+def test_a_private_type_beside_a_public_function_of_one_name_leaves_the_glob_to_give_the_trait(make_repo):
+    """x1: `mod f { struct T2 {} pub fn T2() {} }`, `use f::T2;` (the function: the private struct cannot be imported) and `use r::*;` where `T2` is the trait:
+    cargo `repo-impl` both ways. The private name is on the path but not readable from here, and that is the end of an import, not a step that fails."""
+    source = IN_M_OVERRIDE + "mod f { struct T2 {} pub fn T2() {} }\nmod r { pub use crate::m::Tr as T2; }\nuse f::T2;\nuse r::*;\n" + GO
+    assert result_of(make_repo, source) == ("edge", IMPL_EDGE)
+
+
+def test_an_extern_crate_alias_under_a_cfg_is_conditional_where_it_is_written(make_repo, tmp_path_factory):
+    """x2c: `#[cfg(a)] extern crate dep as y;` and `use y::Tr as _;` in the root, the call outside the cfg: with `a` off there is no `y` (cargo does not
+    build), with it on `repo-impl`. The name exists only under a cfg the call is not under: unresolved, as for any name that does."""
+    source = A + " extern crate dep as y;\n" + IMPL_DEP + "use y::Tr as _;\npub fn go() -> &'static str { S::g() }\n"
+    assert seen_by_cargo(make_repo, tmp_path_factory, source, DEP_Y, extra='dep = { path = "dep" }\n') == ("unresolved", rs.CFG_UNKNOWN)
+
+
+DEP_Y = {"dep/Cargo.toml": DEPT, "dep/src/lib.rs": DEPL}
+IMPL_DEP = "pub struct S;\nimpl dep::Tr for S { fn g() -> &'static str { \"repo-impl\" } }\n"
+
+
+def y_twins(use, first="not"):
+    """The extern prelude name `y` under twin cfgs, used in the module `v`: cargo `ext-blanket` with `a` off, `repo-impl` with it on."""
+    gate = (NA + " extern crate extblanket as y;\n" + A + " extern crate dep as y;\n") if first == "not" else (A + " extern crate dep as y;\n" + NA + " extern crate extblanket as y;\n")
+    return gate + IMPL_DEP + "pub mod v { " + use + " " + VGO + " }\npub use v::go;\n"
+
+
+Y_TWINS = {
+    "xc1 as _": y_twins("use y::Tr as _;"),
+    "xc4 as T7": y_twins("use y::Tr as T7;"),
+    "xc5 a global path": y_twins("use ::y::Tr as _;"),
+    "xc3 the own name": y_twins("use y::Tr;"),
+    "xc6 a glob of the crate": y_twins("use y::*;"),
+    "xc2 the two lines swapped": y_twins("use y::Tr as _;", first="a"),
+}
+
+
+@pytest.mark.parametrize("source", list(Y_TWINS.values()), ids=list(Y_TWINS))
+def test_an_extern_crate_alias_under_a_cfg_is_conditional_from_every_module(make_repo, tmp_path_factory, source):
+    """The root's `#[cfg(..)] extern crate .. as y;` names `y` in every module of the crate, and which crate it is depends on the build."""
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, DEP_Y, extra='dep = { path = "dep" }\n', caller="src/lib:v::go")
+    assert kind == "unresolved", got
+
+
+def test_a_qualified_trait_path_through_a_gated_extern_crate_alias_is_unknown(make_repo, tmp_path_factory):
+    """xc7: `<crate::S as y::Tr>::g()` where `y` is `extblanket` (off) or `dep` (on): cargo `ext-blanket` off, `repo-impl` on."""
+    source = y_twins("").replace(VGO, "pub fn go() -> &'static str { <crate::S as y::Tr>::g() }")
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, DEP_Y, extra='dep = { path = "dep" }\n', caller="src/lib:v::go")
+    assert kind == "unresolved", got
+
+
+def test_a_gated_extern_crate_alias_over_a_dependency_of_the_name_is_unknown(make_repo, tmp_path_factory):
+    """xc8b: a Cargo dependency `y` (the crate `yb`, which re-exports `extblanket::Ext` as `Tr`) and `#[cfg(a)] extern crate dep as y;`: with `a` the item
+    is the name, without it the dependency: cargo `ext-blanket` off, `repo-impl` on."""
+    files = {
+        **DEP_Y,
+        "yb/Cargo.toml": '[package]\nname="yb"\nversion="0.1.0"\nedition="2021"\n[dependencies]\n' + foreign(tmp_path_factory).split("[dependencies]\n")[1],
+        "yb/src/lib.rs": "pub use extblanket::Ext as Tr;\n",
+    }
+    source = A + " extern crate dep as y;\n" + IMPL_DEP + "pub mod v { use y::Tr as _; " + VGO + " }\npub use v::go;\n"
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files, extra='dep = { path = "dep" }\ny = { path = "yb", package = "yb" }\n', caller="src/lib:v::go")
+    assert kind == "unresolved", got
+
+
+def dep2_files(lib):
+    return {"dep/Cargo.toml": DEPT, "dep/src/lib.rs": DEPL, "dep2/Cargo.toml": DEPT.replace('"dep"', '"dep2"') + '[dependencies]\ndep = { path = "../dep" }\n', "dep2/src/lib.rs": lib}
+
+
+DEP2_ROOT_CFG = {
+    "rt1 a rename": ('#![cfg(feature = "a")]\npub use dep::Tr as T2;\n'),
+    "rt2 the own name": ('#![cfg(feature = "a")]\npub use dep::Tr;\n'),
+    "rt3 as _": ('#![cfg(feature = "a")]\npub use dep::Tr as _;\n'),
+    "rt4 a cfg_attr that adds a cfg": ('#![cfg_attr(all(), cfg(feature = "a"))]\npub use dep::Tr as T2;\n'),
+}
+
+
+@pytest.mark.parametrize("lib", list(DEP2_ROOT_CFG.values()), ids=list(DEP2_ROOT_CFG))
+def test_a_dependency_root_under_an_inner_cfg_is_a_conditional_step(make_repo, tmp_path_factory, lib):
+    """With `a` off the dependency is an empty crate and `use dep2::*;` still compiles: cargo `ext-blanket` off, `repo-impl` on."""
+    source = IMPL_DEP + "use dep2::*;\n" + NA + " use extblanket::Ext;\npub fn go() -> &'static str { S::g() }\n"
+    extra = 'dep = { path = "dep" }\ndep2 = { path = "dep2" }\n'
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, dep2_files(lib), extra=extra)
+    assert kind == "unresolved", got
+
+
+def test_a_dependency_root_under_only_inert_inner_attributes_keeps_its_edge(make_repo, tmp_path_factory):
+    """`#![no_std]`, `#![deny(missing_docs)]` and `#![cfg_attr(docsrs, feature(doc_cfg))]` do not make the crate's items conditional: cargo `repo-impl`
+    both ways."""
+    lib = '#![no_std]\n#![deny(missing_docs)]\n#![cfg_attr(docsrs, feature(doc_cfg))]\npub use dep::Tr as T2;\n'
+    source = IMPL_DEP + "use dep2::*;\npub fn go() -> &'static str { S::g() }\n"
+    extra = 'dep = { path = "dep" }\ndep2 = { path = "dep2" }\n'
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, dep2_files(lib), extra=extra)
+    assert (kind, got) == ("edge", "src/lib:<S as Tr>::g"), got
+
+
+def ring(call_in_a, b_first=False, qualified=False):
+    """`a` has the trait as `_` and globs `b`, `b` globs `a` and holds `go`; the extra call in `a` is one more question to ask: cargo `repo-impl`."""
+    call = "crate::S::g()" if not qualified else "<crate::S as crate::b::Tr>::g()"
+    a = "pub mod a { pub use crate::m::Tr as _; pub use crate::b::*; %s }\n" % ("pub fn ga_go() -> &'static str { crate::S::g() }" if call_in_a else "")
+    b = "pub mod b { pub use crate::a::*; pub fn go() -> &'static str { %s } }\n" % call
+    head = IN_M_OVERRIDE.replace("mod m", "pub mod m")
+    return head + (b + a if b_first else a + b)
+
+
+def test_the_answer_for_a_call_does_not_depend_on_which_call_is_asked_first(make_repo):
+    """ord_*: a glob cycle `a` <-> `b`. The tip answered an edge for `b::go` when `a` had no call, lost it when a call was added in `a`, and had it again
+    with `mod b` written first. A cycle is unresolved from every start: the three answers are one."""
+    answers = {
+        "no call in a": result_of(make_repo, ring(False), caller="src/lib:b::go"),
+        "a call in a": result_of(make_repo, ring(True), caller="src/lib:b::go"),
+        "b written first": result_of(make_repo, ring(True, b_first=True), caller="src/lib:b::go"),
+    }
+    assert len(set(answers.values())) == 1, answers
+    assert next(iter(answers.values()))[0] == "unresolved"
+
+
+def test_a_qualified_path_in_a_glob_cycle_is_answered_the_same_whichever_call_comes_first(make_repo):
+    """ord2: `<crate::S as crate::b::Tr>::g()` in `b` (a trait of the glob cycle): the same three questions, one answer."""
+    answers = {
+        "no call in a": result_of(make_repo, ring(False, qualified=True), caller="src/lib:b::go"),
+        "a call in a": result_of(make_repo, ring(True, qualified=True), caller="src/lib:b::go"),
+        "b written first": result_of(make_repo, ring(True, b_first=True, qualified=True), caller="src/lib:b::go"),
+    }
+    assert len(set(answers.values())) == 1, answers
+
+
+AT_USE = {
+    "at2 a use": ("#[pm::swap] use m::Tr;\n", "pub fn go() -> &'static str { <S as Tr>::g() }\n", "use crate::o::Oth as Tr;"),
+    "at3 a pub use behind a glob": ("mod q { #[pm::swap] pub use crate::m::Tr; }\nuse q::*;\n", "pub fn go() -> &'static str { <S as Tr>::g() }\n", "pub use crate::o::Oth as Tr;"),
+}
+
+
+@pytest.mark.parametrize("head, call, emits", list(AT_USE.values()), ids=list(AT_USE))
+def test_an_attribute_macro_on_a_use_makes_the_import_unknown_for_a_qualified_path(make_repo, tmp_path_factory, head, call, emits):
+    """The macro `pm::swap` emits `emits` in place of the `use` (here `Oth`, whose impl for `S` answers `oth-impl`): cargo `oth-impl` both ways, so
+    the path `<S as Tr>` cannot be read as written."""
+    files = {
+        "pm/Cargo.toml": '[package]\nname="pm"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n',
+        "pm/src/lib.rs": "use proc_macro::TokenStream;\n#[proc_macro_attribute] pub fn swap(_a: TokenStream, _i: TokenStream) -> TokenStream { \"%s\".parse().unwrap() }\n" % emits,
+    }
+    source = IN_M_OVERRIDE + OTHER + head + call
+    kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files, extra='pm = { path = "pm" }\n')
+    assert kind == "unresolved", got
+
+
+def test_the_reason_is_a_cfg_only_when_a_cfg_is_why(make_repo, tmp_path_factory):
+    """rs1, rs3: the name `T2` is declared under twin cfgs (two structs) or a gated glob brings a struct `T2`, and the trait is in scope in no build
+    (cargo `ext-blanket` both ways): the reason is the scope one, as on main, not CFG_UNKNOWN."""
+    twins = IN_M_OVERRIDE + f"mod w {{ pub use crate::m::Tr as T2; }}\nmod o {{ pub struct P; pub struct Q; }}\n{A} use o::P as T2;\n{NA} use o::Q as T2;\n" + EXTU + GO
+    gated_glob = IN_M_OVERRIDE + f"mod w {{ pub use crate::m::Tr as T2; }}\nmod o {{ pub struct T2; }}\n{A} use o::*;\nuse extblanket::globempty::*;\n" + EXTU + GO
+    ext = tmp_path_factory.mktemp("extblanket")
+    (ext / "src").mkdir()
+    (ext / "Cargo.toml").write_text(EXT_CARGO)
+    (ext / "src" / "lib.rs").write_text(EXT_LIB + "pub mod globempty { pub struct Nothing; }\n")
+    cargo = FEATURES + f'[dependencies]\nextblanket = {{ path = "{ext.as_posix()}" }}\n'
+    for source in (twins, gated_glob):
+        assert result_of(make_repo, source, cargo=cargo) == ("unresolved", rs.TRAIT_NOT_VISIBLE)
+
+
+def test_a_reason_stays_a_cfg_when_a_gated_twin_is_the_trait(make_repo, tmp_path_factory):
+    """The twins `#[cfg(a)] use m::Tr as T2; #[cfg(not(a))] use o::P as T2;` and no other way to the trait: whether the trait is in scope depends on the cfg."""
+    source = IN_M_OVERRIDE + f"mod o {{ pub struct P; }}\n{A} use m::Tr as T2;\n{NA} use o::P as T2;\n" + GO
+    assert result_of(make_repo, source) == ("unresolved", rs.CFG_UNKNOWN)
+
+
+EXTERN_COSTS = {
+    # xc10: `extern crate self as app;` in the root names the crate itself: cargo `repo-impl` both ways
+    "xc10 extern crate self as app": ("pub mod m { pub trait Tr { fn g() -> &'static str { \"tr-default\" } } impl Tr for super::S { fn g() -> &'static str { \"repo-impl\" } } }\npub struct S;\nextern crate self as app;\nuse app::m::Tr;\n" + GO, "src/lib:m::<S as Tr>::g", None),
+    # xc12: the plain `extern crate dep;` of the root and a path that begins at it: cargo `repo-impl` both ways
+    "xc12 a plain extern crate and a qualified path": ("extern crate dep;\n" + IMPL_DEP + "pub fn go() -> &'static str { <S as dep::Tr>::g() }\n", "src/lib:<S as Tr>::g", DEP_Y),
+    "a plain extern crate and a use of it": ("extern crate dep;\n" + IMPL_DEP + "use dep::Tr;\n" + GO, "src/lib:<S as Tr>::g", DEP_Y),
+}
+
+
+@pytest.mark.parametrize("source, callee, files", list(EXTERN_COSTS.values()), ids=list(EXTERN_COSTS))
+def test_a_path_that_begins_at_a_plain_extern_crate_of_the_root_keeps_its_edge(make_repo, source, callee, files):
+    cargo = FEATURES + ('[dependencies]\ndep = { path = "dep" }\n' if files else "")
+    assert result_of(make_repo, source, cargo=cargo, files=files) == ("edge", callee)
