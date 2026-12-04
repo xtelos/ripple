@@ -171,10 +171,10 @@ def test_the_ids_impact_emits_run_the_tests_they_name(crate, monkeypatch, tmp_pa
     monkeypatch.setenv("RIPPLE_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
     repo = crate("mixed")
     graph = load_repo(repo).graph
-    callers = [e["symbol"] for es in queries.impact(graph, "add")["by_file"].values() for e in es if e["symbol"] != "src/main:main"]
-    result = check(repo, callers)
-    assert result["passed"] is True and result["counts"]["passed"] == 5, result
-    assert len(callers) == 5
+    ids = [t["node_id"] for t in queries.impact(graph, "add")["tests"]]
+    assert len(ids) == 5
+    result = check(repo, ids)
+    assert result["passed"] is True and result["counts"]["passed"] == 5, result  # the workspace has 11: the ids ran their five and no other
 
 
 def test_a_test_target_that_holds_no_test_is_not_a_pass(crate):

@@ -33,7 +33,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from ripple.java_indexer import Declarations, load_parser
-from ripple.java_resolver import JavaResolver
+from ripple.java_resolver import IMPLICIT_SUPER, JavaResolver
 from ripple.profile import JAVA
 
 CALLS = ("method_invocation", "object_creation_expression", "explicit_constructor_invocation", "enum_constant")
@@ -51,17 +51,18 @@ class Site:
 
     def __init__(self, file, at, shown, outcome, t):
         whole = at
-        while whole.parent is not None and whole.type not in CALLS:
+        implicit = shown == IMPLICIT_SUPER  # the `super()` nobody wrote: `at` is the `{` of a constructor, or the name of a class with none
+        while not implicit and whole.parent is not None and whole.type not in CALLS:
             whole = whole.parent
         statement = whole
         while statement.parent is not None and not statement.type.endswith(("statement", "declaration", "declarator")) and statement.type != "enum_constant":
             statement = statement.parent
         self.file, self.kind, self.info = file, outcome[0], outcome[1]
         self.name = at.text.decode() if whole.type == "method_invocation" else "<init>"
-        arguments = whole.child_by_field_name("arguments")
+        arguments = whole.child_by_field_name("arguments") if not implicit else None
         self.nargs = len([c for c in arguments.named_children if c.type not in COMMENTS]) if arguments is not None else 0
         self.line = at.start_point[0] + 1
-        self.lines = {self.line, statement.start_point[0] + 1, *range(whole.start_point[0] + 1, whole.end_point[0] + 2)}
+        self.lines = {self.line, statement.start_point[0] + 1, *range(whole.start_point[0] + 1, whole.end_point[0] + 2)} if not implicit else {self.line}
         if statement.parent is not None and statement.parent.type in ("field_declaration", "local_variable_declaration", "constant_declaration"):
             self.lines.add(statement.parent.start_point[0] + 1)  # javac puts a declaration's initializer on the line of its modifiers
         # where javac may have put it when the statement's own lines do not hold it: anywhere in the member around
@@ -79,7 +80,7 @@ class Site:
         self.anonymous = ""  # "super" or "new" for the two sites of `new T() { ... }`
         # `super(...)`, `this(...)` and an enum constant (whose body makes javac write the call of the enum's constructor
         # inside the body's own constructor) are the invokes at the head of a constructor, which javac writes for itself
-        self.explicit = whole.type == "explicit_constructor_invocation" or (whole.type == "enum_constant" and whole.child_by_field_name("body") is not None)
+        self.explicit = implicit or whole.type == "explicit_constructor_invocation" or (whole.type == "enum_constant" and whole.child_by_field_name("body") is not None)
         self.text = ""
 
 
@@ -95,7 +96,7 @@ class Sites(JavaResolver):
         whole = at
         while whole.parent is not None and whole.type not in CALLS:
             whole = whole.parent
-        anonymous = self.d.anonymous_at.get(whole.id)
+        anonymous = self.d.anonymous_at.get(whole.id) if shown != IMPLICIT_SUPER else None  # (a local class inside an anonymous one is not its `new`)
         if anonymous is not None and outcome[0] == "edge":
             site.anonymous = "new" if [c for c, _ in outcome[1]] == [anonymous.fqn] else "super"
         self.sites.append(site)

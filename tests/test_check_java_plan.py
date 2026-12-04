@@ -98,8 +98,10 @@ def test_the_id_impact_prints_for_a_test_method_is_accepted(tmp_path):
     graph = load_repo(str(repo), lang="java").graph
     impact = queries.impact(graph, "com.acme.shop.Cart.add(String,int)")
     listed = [e["symbol"] for entries in impact["by_file"].values() for e in entries]
-    assert listed == ["com.acme.shop.CartTest.addsItems()"]
-    assert jc.normalize(repo, listed) == [f"{CART}::CartTest.addsItems()"]
+    # the shop fixture has a pom.xml and JUnit 5, so the test is listed under `tests` with the id check takes (java_tests.py), not as code
+    assert listed == [] and [t["symbol"] for t in impact["tests"]] == ["com.acme.shop.CartTest.addsItems()"]
+    assert jc.normalize(repo, [impact["tests"][0]["node_id"]]) == [f"{CART}::CartTest.addsItems"]
+    assert jc.normalize(repo, ["com.acme.shop.CartTest.addsItems()"]) == [f"{CART}::CartTest.addsItems()"]  # the symbol id of a caller still is
     other = queries.impact(graph, "com.acme.shop.Cart.total()")
     for symbol in (e["symbol"] for entries in other["by_file"].values() for e in entries):
         jc.normalize(repo, [symbol])  # every test method it lists resolves

@@ -243,7 +243,7 @@ def test_callees_impact_and_path_work_on_a_java_repo(capsys):
     impacted = json.loads(capsys.readouterr().out)
     callers_found = {e["symbol"] for entries in impacted["by_file"].values() for e in entries}
     assert {"com.acme.shop.Cart.receipt()", "com.acme.shop.CartTest.addsItems()", "com.acme.shop.Reports.sum(List)"} <= callers_found
-    assert impacted["tests"] == []  # JUnit is not collected yet: every caller is code to update
+    assert impacted["tests"] == []  # no pom.xml or Gradle file at this root, so no id check could run: every caller is code to update
     assert main(["path", "CartTest.main", "Item.free", "--repo", str(SHOP_JAVA), "--json"]) == 0
     chain = json.loads(capsys.readouterr().out)["path"]
     assert chain[0]["symbol"] == "com.acme.shop.CartTest.main(String[])" and chain[-1]["symbol"] == "com.acme.shop.Item.free(String)"

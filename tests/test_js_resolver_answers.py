@@ -304,7 +304,8 @@ ALIAS_CONFIG = {"jsconfig.json": json.dumps({"compilerOptions": {"baseUrl": ".",
 
 
 def test_an_alias_and_a_relative_path_classify_the_file_they_find_alike(make_repo):
-    """Data and a package's file are outside the repo's code (a package), a file ripple does not read that holds code is unresolved."""
+    """JSON and a package's file are outside the repo's code (a package), a file ripple does not read that holds code, or that a tool may
+    run as code (a `.css`: Node's require runs it as JavaScript), is unresolved."""
     repo = make_repo(
         {
             **ALIAS_CONFIG,
@@ -320,7 +321,7 @@ def test_an_alias_and_a_relative_path_classify_the_file_they_find_alike(make_rep
     modules = modules_of(repo)
     for name, kind in [
         ("data.json", "package"),
-        ("main.css", "package"),
+        ("main.css", "unresolved"),
         ("node_modules/app/a.js", "package"),
         ("Child.vue", "unresolved"),
         (".gen/g.js", "unresolved"),
@@ -441,13 +442,13 @@ def test_a_file_that_appears_where_a_relative_path_looked_changes_the_stated_rea
 
 
 def test_a_data_file_that_appears_where_a_relative_path_looked_is_not_served_from_a_stale_cache(make_repo, tmp_path_factory):
-    repo = make_repo({"main.mjs": "import logo from './logo.svg';\nlogo.trim();\n"})
+    repo = make_repo({"main.mjs": "import logo from './logo.json';\nlogo.trim();\n"})
     cache = cache_of(tmp_path_factory)
     assert load(repo, cache)[0].external_calls == 0  # nothing is there: the call is unresolved
-    (repo / "logo.svg").write_text("<svg/>")
+    (repo / "logo.json").write_text("{}")
     graph, hit = load(repo, cache)
     assert not hit and graph.external_calls == 1  # a file that holds no code: a package
-    (repo / "logo.svg").unlink()
+    (repo / "logo.json").unlink()
     graph, hit = load(repo, cache)
     assert not hit and graph.external_calls == 0
 
