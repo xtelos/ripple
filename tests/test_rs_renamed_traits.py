@@ -715,14 +715,14 @@ Y_TWINS = {
 def test_an_extern_crate_alias_under_a_cfg_is_conditional_from_every_module(make_repo, tmp_path_factory, source):
     """The root's `#[cfg(..)] extern crate .. as y;` names `y` in every module of the crate, and which crate it is depends on the build."""
     kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, DEP_Y, extra='dep = { path = "dep" }\n', caller="src/lib:v::go")
-    assert kind == "unresolved", got
+    assert (kind, got) == ("unresolved", rs.CFG_UNKNOWN)  # the cfg is why, and the reason says so
 
 
 def test_a_qualified_trait_path_through_a_gated_extern_crate_alias_is_unknown(make_repo, tmp_path_factory):
     """xc7: `<crate::S as y::Tr>::g()` where `y` is `extblanket` (off) or `dep` (on): cargo `ext-blanket` off, `repo-impl` on."""
     source = y_twins("").replace(VGO, "pub fn go() -> &'static str { <crate::S as y::Tr>::g() }")
     kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, DEP_Y, extra='dep = { path = "dep" }\n', caller="src/lib:v::go")
-    assert kind == "unresolved", got
+    assert (kind, got) == ("unresolved", rs.CFG_UNKNOWN)
 
 
 def test_a_gated_extern_crate_alias_over_a_dependency_of_the_name_is_unknown(make_repo, tmp_path_factory):
@@ -735,7 +735,7 @@ def test_a_gated_extern_crate_alias_over_a_dependency_of_the_name_is_unknown(mak
     }
     source = A + " extern crate dep as y;\n" + IMPL_DEP + "pub mod v { use y::Tr as _; " + VGO + " }\npub use v::go;\n"
     kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files, extra='dep = { path = "dep" }\ny = { path = "yb", package = "yb" }\n', caller="src/lib:v::go")
-    assert kind == "unresolved", got
+    assert (kind, got) == ("unresolved", rs.CFG_UNKNOWN)
 
 
 def dep2_files(lib):
@@ -816,7 +816,7 @@ def test_an_attribute_macro_on_a_use_makes_the_import_unknown_for_a_qualified_pa
     }
     source = IN_M_OVERRIDE + OTHER + head + call
     kind, got = seen_by_cargo(make_repo, tmp_path_factory, source, files, extra='pm = { path = "pm" }\n')
-    assert kind == "unresolved", got
+    assert (kind, got) == ("unresolved", rs.TRAIT_PATH_UNSURE)  # not a cfg: the reason must not say one
 
 
 def test_the_reason_is_a_cfg_only_when_a_cfg_is_why(make_repo, tmp_path_factory):
@@ -852,3 +852,64 @@ EXTERN_COSTS = {
 def test_a_path_that_begins_at_a_plain_extern_crate_of_the_root_keeps_its_edge(make_repo, source, callee, files):
     cargo = FEATURES + ('[dependencies]\ndep = { path = "dep" }\n' if files else "")
     assert result_of(make_repo, source, cargo=cargo, files=files) == ("edge", callee)
+
+
+# ---- review round 3: what a mutation of each step of the proof showed no test held
+
+DIAMOND = {
+    "m0": "pub use crate::m4::*;",
+    "m1": "pub use crate::m2::*; pub use crate::m0::*;",
+    "m2": "pub use crate::m::Tr as T2;",
+    "m4": "pub use crate::m0::*; pub use crate::m1::*; pub fn go4() { <crate::S as T2>::g(); }",
+    "v0": "pub use crate::m4::*; pub fn go() { <crate::S as T2>::g(); }",
+}
+
+
+def diamond(order):
+    return IN_M_OVERRIDE.replace("mod m", "pub mod m") + "".join(f"pub mod {name} {{ {DIAMOND[name]} }}\n" for name in order)
+
+
+def test_a_diamond_of_glob_cycles_is_answered_the_same_in_every_order_the_modules_are_written_in(make_repo):
+    """ord3: m4 and m0 glob each other, m1 globs both and m2 (the trait as `T2`), and m4 globs m1: the cycle m0, m4, m1 is entered from m4 first or
+    from m1 first. A question inside a cycle that is asked again before the cycle is closed must say it is in the cycle, else it keeps an answer that
+    depends on the walk (an edge for `m4::go4` when `m0` is written before `m1`, none when `m4` is). Cargo builds all of them, `tr-impl` whatever the order."""
+    names = list(DIAMOND)
+    orders = [names[i:] + names[:i] for i in range(len(names))] + [names[::-1], ["m0", "m1", "m2", "v0", "m4"], ["m4", "m1", "m0", "m2", "v0"]]
+    answers = {}
+    for order in orders:
+        for caller in ("src/lib:m4::go4", "src/lib:v0::go"):
+            answers.setdefault(caller, set()).add(result_of(make_repo, diamond(order), caller=caller))
+    assert all(len(a) == 1 for a in answers.values()), answers
+    assert all(next(iter(a))[0] == "unresolved" for a in answers.values()), answers
+
+
+def test_a_crate_the_manifest_does_not_name_is_unknown_not_nothing(make_repo):
+    """pq6: `use zzcrate::Ext as Tr;` beside `use r::*;` (which brings the repo trait `Tr`). ripple finds no crate `zzcrate` in Cargo.toml, and cargo can be
+    given one that is not there (`--extern` in RUSTFLAGS or a config file), which makes the explicit import the name: it beats the glob, and the call
+    runs `Ext`'s function, not the repo's (the review-3 fuzzer, which builds with rustc and `--extern`, met this in 9 crates). Not found is unknown."""
+    source = IN_M_OVERRIDE + "mod r { pub use crate::m::Tr; }\nuse zzcrate::Ext as Tr;\nuse r::*;\n" + GO
+    assert result_of(make_repo, source) == ("unresolved", rs.TRAIT_NOT_VISIBLE)
+
+
+FN_ONLY = {
+    "an import of a function": "use f::T2;\n",
+    "a glob that has a function of the name": "use f::*;\n",
+}
+
+
+@pytest.mark.parametrize("head", list(FN_ONLY.values()), ids=list(FN_ONLY))
+def test_a_path_to_a_name_that_is_only_a_function_leaves_the_glob_to_give_the_trait(make_repo, head):
+    """pq16, pq17: the root has a function `T2` (by an import or a glob), `mod v` imports `crate::T2` (so the function, the type namespace has no `T2` there)
+    and globs `r`, where `T2` is the trait: cargo `tr-impl` both ways. The name is found in another namespace, so the import brings nothing here."""
+    source = (
+        IN_M_OVERRIDE + "mod f { pub fn T2() {} }\n" + head + "mod r { pub use crate::m::Tr as T2; }\n"
+        "mod v { use crate::T2; use crate::r::*; use crate::S; pub fn go() -> &'static str { S::g() } }\npub use v::go;\n"
+    )
+    assert result_of(make_repo, source, caller="src/lib:v::go") == ("edge", IMPL_EDGE)
+
+
+def test_the_own_root_under_an_inner_cfg_does_not_make_its_own_extern_crate_self_conditional(make_repo):
+    """pq8: `#![cfg(feature = "a")]` at the top of the crate and `extern crate self as app;`: the call is in the crate, so it is built only when the
+    root is (cargo `tr-impl` with `a`; without it the crate is empty and the program does not link). The gated root is a step only from another crate."""
+    source = '#![cfg(feature = "a")]\nextern crate self as app;\n' + IN_M_OVERRIDE + "use app::m::Tr as T2;\n" + GO
+    assert result_of(make_repo, source) == ("edge", IMPL_EDGE)
