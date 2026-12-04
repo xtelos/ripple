@@ -262,7 +262,6 @@ LIMITS = (
     "method references (`F::f` names a method, it does not call it)",
     "reflection, proxies, service loaders and frameworks that call by annotation",
     "Lombok and annotation-processor output, and `outer.new Inner()`",
-    "a symbol that no resolved call reaches (impact then lists only the unresolved calls of its own name, under possible_missed_callers)",
     "a test more than five calls of the repo away from a call ripple could not resolve",
 )
 JAVA_LIMITS = "A Java test can reach the symbol and be in no list when it does so through " + "; ".join(LIMITS) + ", and everything is within the depth asked."

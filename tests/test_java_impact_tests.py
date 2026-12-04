@@ -1903,7 +1903,7 @@ def test_a_file_in_a_module_whose_tests_have_no_id_is_given_no_command(make_repo
 # ---- round 2: the limits, once ---------------------------------------------------------------------------------------------------
 
 LIMIT_KEYS = (
-    "implicit calls", "methods the JDK or a library calls back", "method references", "reflection", "Lombok", "no resolved call reaches",
+    "implicit calls", "methods the JDK or a library calls back", "method references", "reflection", "Lombok",
     "more than five calls",
 )
 
@@ -1916,7 +1916,7 @@ def test_the_limits_of_what_impact_names_for_java_are_one_list_that_the_readme_t
 
     from ripple import server
 
-    assert len(java_tests.LIMITS) == len(LIMIT_KEYS) == 7
+    assert len(java_tests.LIMITS) == len(LIMIT_KEYS) == 6
     for key in LIMIT_KEYS:
         assert sum(key in item for item in java_tests.LIMITS) == 1, key
     sentence = java_tests.JAVA_LIMITS
@@ -1996,8 +1996,7 @@ def test_what_a_stated_limit_leaves_out_is_left_out(make_repo, name):
 
 
 @needs_parser
-@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG: a stated limit (no resolved call reaches the symbol): the collection is asked only about symbols some edge reaches (queries.py)")
-def test_a_helper_whose_call_is_the_only_way_to_a_symbol_no_edge_reaches_is_left_out(make_repo):
+def test_a_helper_whose_call_is_the_only_way_to_a_symbol_no_edge_reaches_is_named(make_repo):
     files = {"pom.xml": pom(), MAIN: CART}
     files[T + "Helper.java"] = "package com.acme;\nclass Helper { static int via() { return org.springframework.Factory.make().total(); } }\n"
     files[T + "LimitTest.java"] = f"package com.acme;\n{JUP_IMPORT}class LimitTest {{ @Test void reaches() {{ Helper.via(); }} }}\n"
