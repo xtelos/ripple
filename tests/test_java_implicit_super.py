@@ -296,3 +296,50 @@ def test_javacs_own_invokes_judge_every_implicit_edge_of_the_probes():
         dropped += [e for e in oracle.explained if "super (implicit)" in e]
     assert sites >= 90, sites  # (95 when written)
     assert wrong == [] and dropped == [], (wrong, dropped)
+
+
+# ---- round 3: JDK 25 lets statements come before `super(..)` / `this(..)` -----------------------------------------------------------
+
+
+FLEX_C = "package p; public class C { public C() {} public C(int a) {} }"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if (a < 0) throw new IllegalArgumentException(); super(a);",
+        "int x = a; super(x);",
+        "foo(); super(a);",
+        "try { foo(); } finally { } super(a);",
+        "Runnable r = () -> { }; super();",
+        "int x = a; this(x);",
+    ],
+)
+def test_a_constructor_that_runs_statements_before_super_or_this_has_no_implicit_super_edge(make_repo, body):
+    """cases/flexrepo of the review: the pinned grammar reads the late `super(a)` as an ERROR node and the first statement as something else, and
+    the resolver drew `D(int) -> C()`, a call the source never makes (it calls `super(a)` or `this(..)`, after the statements). javac 21 refuses
+    these ("call to super must be first statement in constructor"), JDK 25 (JEP 513) accepts them, and when one is there no implicit call is made."""
+    source = f"package p; public class D extends C {{ D(int a) {{ {body} }} D(long l) {{ }} static void foo() {{ }} }}"
+    g = index(make_repo, {"src/main/java/p/C.java": FLEX_C, "src/main/java/p/D.java": source})
+    assert supers(g, "p.D.<init>(int)") == set(), supers(g, "p.D.<init>(int)")
+    assert any("could not read the body" in r and "may call this(...) or super(...)" in r for r in reasons(g, "p.D.<init>(int)")), reasons(g, "p.D.<init>(int)")
+    assert supers(g, "p.D.<init>(long)") == {"p.C.<init>()"}  # its neighbour is read as before
+
+
+def test_a_this_or_super_call_anywhere_in_the_body_is_no_implicit_call():
+    """A grammar that reads the JDK 25 shape gives an `explicit_constructor_invocation` that is not the first statement: any such call, at any
+    depth of the body but not inside a class declared there, means the constructor writes its own call. (The pinned grammar cannot produce one
+    here, so the nodes are stand-ins.)"""
+    from ripple.java_resolver import JavaResolver
+
+    class Node:
+        def __init__(self, type_, *children, error=False):
+            self.type, self.named_children, self.has_error = type_, list(children), error
+
+    call = Node("explicit_constructor_invocation")
+    assert JavaResolver.constructor_calls(Node("constructor_body", Node("expression_statement"), Node("block", call))) == "yes"
+    assert JavaResolver.constructor_calls(Node("constructor_body", call)) == "yes"
+    assert JavaResolver.constructor_calls(Node("constructor_body", Node("class_declaration", Node("constructor_body", call)))) == "no"
+    assert JavaResolver.constructor_calls(Node("constructor_body", Node("expression_statement"))) == "no"
+    assert JavaResolver.constructor_calls(Node("constructor_body", Node("ERROR", error=True), error=True)) == "unread"
+    assert JavaResolver.constructor_calls(Node("constructor_body", Node("ERROR", error=True), call, error=True)) == "yes"

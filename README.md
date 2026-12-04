@@ -1658,6 +1658,14 @@ true before the `gradle-live` job: the Gradle 9 half of the JUnit 4 module (9 te
 Maven repository the java entries fill, so it runs in them against the Gradle the runner image has (89 of the 98 skipped in the
 3.12 java job of run 45662198279 on main).
 
+**Live tests CI does not run.** `tests/test_java_impact_tests.py` (the ids `impact` lists) has live tests that no CI job runs. Its Maven round trips
+run in the java matrix jobs (`RIPPLE_REQUIRE_LIVE_MAVEN=1`). Its four live Gradle tests (the id round trip on Gradle 9.9.1, the JUnit 4 default
+framework, the JUnit 5 test with no framework line, and the id round trip on Gradle 8.10.2 with no `junit-platform-launcher`) skip in the matrix, which
+sets no Gradle variable, and `gradle-live` runs only the three modules it lists (`LIVE_GRADLE_TESTS`). Its three vintage-engine tests (JUnit 4 and 3 ids on
+surefire's JUnit 4 provider and on the vintage engine, and the overloaded JUnit 4 test) skip everywhere, as nothing sets `RIPPLE_TEST_M2_VINTAGE`.
+So the Gradle id rules, the JUnit 4 provider and the vintage engine are proven by hand only: run that file with the variables of `ci/warm-gradle.sh`
+(and `RIPPLE_TEST_M2_VINTAGE` pointing at a Maven repository that holds the vintage engine and `surefire-junit4`) before a change to `ripple/java_tests.py`.
+
 What it costs. Measured on a 16-core machine with the install in place, one module after the other with the default JDK 25 and
 Gradle 8 on JDK 21 (one pytest run each, wall times from their logs): 58 tests in 718 s, 22 in 265 s, 18 in 269 s, 21 minutes
 in all. Every check runs Gradle with `--no-daemon`. `ci/warm-gradle.sh` into an empty directory took between 32 s and 114 s over
@@ -1703,8 +1711,15 @@ symbol broken it fails.
   shape ripple knows: the plugins `java`, `java-library`, `application` and the few that only report or publish; repositories; dependencies with literal
   arguments on the usual configurations; the test task with `useJUnitPlatform()`, `useJUnit()` or nothing (a JUnit 5 test is then discovered by nobody, measured)
   and settings such as `maxParallelForks` or `testLogging`, never `enabled`, `isEnabled`, `setEnabled`, `onlyIf`, a filter, `include`, `exclude`, tags or engines;
-  the `testing.suites` block of `gradle init`; the compile tasks' encoding and release; the `java` block; `buildSrc`, an applied script, `subprojects`, `project(..)`, an
-  `if`, a `tasks.register`, a version catalogue `alias(..)` plugin and a settings script that says more than `rootProject.name` and `include` leave no id. The poms,
+  the `testing.suites` block of `gradle init`; the compile tasks' encoding and release; the `java` block with only `toolchain`, `sourceCompatibility`, `targetCompatibility`,
+  `withSourcesJar()` and `withJavadocJar()` in it (its `sourceSets` can exclude or move the test classes, measured, so anything else in it leaves no id); `buildSrc`, an applied script, `subprojects`, `project(..)`, an
+  `if`, a `tasks.register`, a version catalogue `alias(..)` plugin and a settings script that says more than `rootProject.name` and `include` leave no id. In a
+  multi-project build a statement ripple does not read in ANY script (`configure(..)`, `tasks.getByPath(':a:test')`, a hook, an `allprojects` block) may disable or
+  filter another project's tests, so it leaves every project without an id, not only its own. A script on the JUnit Platform with no `junit-platform-launcher`
+  in its dependencies leaves no id, as Gradle 9 cannot start the task (measured on 9.9.1), unless the repo's `gradlew` and its `gradle-wrapper.properties` pin Gradle 8
+  or older, which runs it (measured on 8.10.2, with a deprecation): `check` takes that `gradlew`. With no wrapper `check` takes the `gradle` on PATH, so the rule stays; the wrapper
+  files are fingerprinted too. A Maven plugin that only `<pluginManagement>` names is not applied: it is read only when a `<plugins>` of the pom chain names it or
+  `mvn test` binds it for a jar module (resources, compiler, surefire), and for another packaging every managed plugin is read. The poms,
   `.mvn/` files, Gradle scripts and the files of a `buildSrc` are fingerprinted with the sources, so an edit to one (or creating one) rebuilds the ids.
 
 What `impact` gives no id, it says: `tests_not_listed` holds each caller that looks like a test, with the reason (it stays among the callers too). The cases
@@ -1730,7 +1745,7 @@ test helper or a method of main code, is looked at: a test of it, or a construct
 edges (a custom assertion, a fixture, a main-code service), up to five calls of the repo away, are named with the function and its call. The entry says whether the
 test has an id `check` runs. More than 40 such entries are one counted line that says to run every test. The search by name is repeated (a function found that way is
 itself looked for by name, up to eight rounds), and what only the repeats find is one counted line too, never silence. A name matches a name: ripple has no argument
-count for an unresolved call, so a common method name (`get`, `add`) names many, and a call whose reason names its receiver's type or its argument count is matched only to a method of that type with that many parameters. Measured on 50 random methods of each corpus: java-gson answers had a median of 20 entries (p90 109, max 472; 508, 752 and 962 before), 39 of the 50 with the counted line, and java-commons-lang a median of 4 (p90 37, max 304; 9, 99 and 750 before), 16 of the 50 with it.
+count for an unresolved call, so a common method name (`get`, `add`) names many, and a call whose reason names its receiver's type or its argument count is matched only to a method that call can run, with that many parameters: one of that type, one it inherits, one a subtype declares, and one a subtype inherits from a class that has nothing to do with the type (`Impl extends Base implements Sink`: a call on a `Sink` runs `Base.put`). A candidate is dropped only when no type the object may be has the method; when the source does not prove that, the test stays named. Measured on 50 random methods of each corpus: java-gson answers had a median of 20 entries (p90 109, max 472; 508, 752 and 962 before), 39 of the 50 with the counted line, and java-commons-lang a median of 4 (p90 37, max 304; 9, 99 and 750 before), 16 of the 50 with it.
 The advice in an entry is a thing `check` takes: a file only when it holds a test with an id, a class only when it is not abstract and holds one, else a class that extends
 it, else the module (or a bare `check`), else nothing, with the reason.
 
@@ -1813,7 +1828,10 @@ every non-final table type below it (`java.util.Arrays`, which is final from JDK
 
 Not followed, and never an edge: method references (`this::show` names a method, it does not call it), reflection,
 Lombok and annotation-processor output, qualified inner-class creation (`outer.new Inner()`), and JDK 25 syntax the grammar does not
-know (those files are listed with the ones that could not be parsed, and read as far as the parser recovers).
+know (those files are listed with the ones that could not be parsed, and read as far as the parser recovers). A constructor whose body
+the parser could not read, such as JDK 25's `D(int a) { if (a < 0) throw ..; super(a); }` (statements before `super(..)`, which javac 21 refuses), draws no implicit
+`super()` edge, since the call it hid may be `super(a)` or a `this(..)`; the implicit call is an unresolved one with that reason. A `this(..)` or `super(..)` anywhere
+in a body means no implicit call.
 A file whose directory does not end in its `package` path is not indexed and is listed with the reason (a Java file a test
 compiles as data), and two files that define one fully qualified name (Android product flavours) are indexed as neither:
 their types have no symbol, calls of them are unresolved, and `ripple index` warns that the files share a module name.

@@ -2103,3 +2103,275 @@ def test_an_unresolved_call_that_names_its_receiver_or_its_argument_count_names_
     assert "com.acme.SvcTest.pushOnSvc()" not in found  # one argument: push(int,int), the only push that reaches Cart.add, takes two
     assert "com.acme.OtherTest.sendOnOther()" not in found  # a call on an Other cannot run Svc.send
     assert "com.acme.UntypedTest.untyped()" in found  # no receiver type to go by: the name decides
+
+
+# ---- round 3 (the second review): what a narrowing may drop, a late super(..), Gradle blocks that choose tests, other projects, Gradle 8 ------------
+
+
+DIAMOND_MAIN = {
+    "src/main/java/com/acme/Base1.java": "package com.acme;\npublic class Base1 { public int getAsInt() { return new Cart().add(1).total(); } }\n",
+    "src/main/java/com/acme/Impl1.java": "package com.acme;\npublic class Impl1 extends Base1 implements java.util.function.IntSupplier { }\n",
+    "src/main/java/com/acme/Sink.java": "package com.acme;\npublic interface Sink { void put(int x); void put(String s); }\n",
+    "src/main/java/com/acme/Base0.java": "package com.acme;\npublic class Base0 { public void put(int x) { new Cart().add(1); } }\n",
+    "src/main/java/com/acme/Impl.java": "package com.acme;\npublic class Impl extends Base0 implements Sink { public void put(String s) { } }\n",
+    "src/main/java/com/acme/Lone.java": "package com.acme;\npublic class Lone { public void put(int x) { new Cart().add(1); } public int getAsInt() { new Cart().add(1); return 1; } }\n",
+}  # fmt: skip
+DIAMOND_TESTS = {
+    T + "ETest.java": f"package com.acme;\n{JUP_IMPORT}class ETest {{\n    static java.util.function.IntSupplier make() {{ return new Impl1(); }}\n    @Test void viaExternal() {{ java.util.function.IntSupplier s = make(); s.getAsInt(); }}\n}}\n",
+    T + "STest.java": f"package com.acme;\n{JUP_IMPORT}class STest {{\n    static Sink make() {{ return new Impl(); }}\n    @Test void viaSink() {{ Sink s = make(); s.put({UNRESOLVED_RECEIVER}); }}\n}}\n",
+    T + "LTest.java": f"package com.acme;\n{JUP_IMPORT}class LTest {{\n    @Test void viaOther() {{ java.util.function.IntSupplier s = ETest.make(); s.getAsInt(); }}\n}}\n",
+}  # fmt: skip
+
+
+@needs_parser
+def test_a_call_on_an_interface_may_run_a_method_a_subtype_inherits_from_a_class_that_has_nothing_to_do_with_it(make_repo):
+    """cases/n_diamond of the second review: `Impl1 extends Base1 implements IntSupplier` runs `Base1.getAsInt` for an `IntSupplier`, and
+    `Impl extends Base0 implements Sink` runs `Base0.put` for a `Sink`. The reason of each call names the receiver's type, and the narrowing by it
+    dropped the test: the class that owns the method is neither above nor below the receiver's type, only above a subtype of it."""
+    graph = graph_of(make_repo(helper_files({**DIAMOND_MAIN, **DIAMOND_TESTS})))
+    for sid, reason in (
+        ("com.acme.ETest.viaExternal()", "a repo class that may be one declares getAsInt"),
+        ("com.acme.STest.viaSink()", "overloads of put on com.acme.Sink"),
+    ):
+        assert any(u.caller == sid and reason in u.reason for u in graph.unresolved), (sid, [u.reason for u in graph.unresolved if u.caller == sid])  # the premise
+    found = entries_of(queries.impact(graph, "Cart.add", limit=500))
+    for sid in ("com.acme.ETest.viaExternal()", "com.acme.STest.viaSink()"):
+        assert sid in found, (sid, sorted(found))
+
+
+@needs_parser
+def test_a_narrowing_by_the_receivers_type_still_drops_a_class_no_object_of_that_type_can_be(make_repo):
+    """`Lone` has a `put(int)` and a `getAsInt()` that reach Cart.add and is neither a Sink nor an IntSupplier nor anything a subtype of them
+    inherits from: the call on a `Sink` / `IntSupplier` cannot run them, and the answer keeps that precision."""
+    graph = graph_of(make_repo(helper_files({**DIAMOND_MAIN, **DIAMOND_TESTS})))
+    result = queries.impact(graph, "Cart.add", limit=500)
+    for sid in ("com.acme.STest.viaSink()", "com.acme.ETest.viaExternal()"):
+        reason = entries_of(result)[sid]["reason"]
+        assert "com.acme.Lone." not in reason, (sid, reason)  # a Sink or an IntSupplier is never a Lone
+    via_other = entries_of(result)["com.acme.LTest.viaOther()"]["reason"]
+    assert "com.acme.Lone.getAsInt()" not in via_other and "com.acme.Base1.getAsInt()" in via_other, via_other
+
+
+@needs_parser
+@pytest.mark.xfail(strict=True, reason="KNOWN-WRONG (java_resolver.select, outside this branch's files): a call on a repo interface whose method comes from an external supertype is an ext call, though a repo subtype inherits it from a class unrelated to the interface")
+def test_a_call_on_a_repo_interface_that_extends_an_external_one_may_run_a_method_a_subtype_inherits_from_an_unrelated_class(make_repo):
+    """cases/n_diamond NTest: `Named extends Supplier<String>`, `Thing extends AbstractThing implements Named`: `named.get()` runs `AbstractThing.get`,
+    and the resolver says it runs code outside the repo (subs_declare asks whether a subtype DECLARES get, and Thing only inherits it)."""
+    files = {
+        "src/main/java/com/acme/Named.java": "package com.acme;\npublic interface Named extends java.util.function.Supplier<String> { }\n",
+        "src/main/java/com/acme/AbstractThing.java": "package com.acme;\npublic abstract class AbstractThing { public String get() { return \"\" + new Cart().add(1).total(); } }\n",
+        "src/main/java/com/acme/Thing.java": "package com.acme;\npublic class Thing extends AbstractThing implements Named { }\n",
+        T + "NTest.java": f"package com.acme;\n{JUP_IMPORT}class NTest {{\n    static Named make() {{ return new Thing(); }}\n    @Test void viaSupplier() {{ Named n = make(); n.get(); }}\n}}\n",
+    }  # fmt: skip
+    graph = graph_of(make_repo(helper_files(files)))
+    assert "com.acme.NTest.viaSupplier()" in entries_of(queries.impact(graph, "Cart.add", limit=500))
+
+
+# the test sources of a build ripple cannot read part of, and where a statement of one script may reach another project's tests
+
+JAVA_BLOCK_FILTERS = [
+    "java { sourceSets { test { java { exclude '**/CartChecks*' } } } }\n",
+    "java { sourceSets { test { java { srcDirs = ['other'] } } } }\n",
+    "java { sourceSets { test { java { setSrcDirs(['other']) } } } }\n",
+    "java { sourceSets { test { java { include '**/CartTest*' } } } }\n",
+    "java { sourceSets { test { java.exclude '**/CartTest*' } } }\n",
+    "java { sourceSets.test.java.srcDirs = ['other'] }\n",
+    "java { toolchain { languageVersion = JavaLanguageVersion.of(21) }\n  sourceSets { test { java { exclude '**/CartTest*' } } } }\n",
+    "java { modularity.inferModulePath = false }\n",
+]
+
+
+@needs_parser
+@pytest.mark.parametrize("block", JAVA_BLOCK_FILTERS)
+def test_a_java_block_that_names_the_source_sets_or_anything_else_than_the_jdk_leaves_no_id(make_repo, block):
+    """cases/n_java_sourcesets: `java { sourceSets { test { java { exclude .. } } } }` filters the classes the test task compiles, and the id of a
+    test it never compiles runs nothing ("No tests found for given includes"). Only the settings that name the JDK and the jars are read."""
+    graph = graph_of(make_repo(gradle(PLATFORM + block)))
+    assert graph.test_ids == {}, sorted(graph.test_ids)
+    assert "says `" in reason_of(graph) and ("sourceSets" in reason_of(graph) or "modularity" in reason_of(graph)), reason_of(graph)
+
+
+@needs_parser
+def test_a_kotlin_java_block_that_filters_the_test_source_set_leaves_no_id(make_repo):
+    graph = graph_of(make_repo(kts(KTS_PLATFORM + 'java {\n  sourceSets { test { java { exclude("**/CartTest*") } } }\n}\n')))
+    assert graph.test_ids == {} and "sourceSets" in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize("tool", ["groovy", "kts"])
+def test_the_java_block_that_names_the_jdk_and_the_jars_keeps_the_ids(make_repo, tool):
+    if tool == "groovy":
+        block = (
+            "java {\n  toolchain { languageVersion = JavaLanguageVersion.of(21) }\n  sourceCompatibility = JavaVersion.VERSION_21\n"
+            "  targetCompatibility = JavaVersion.VERSION_21\n  withSourcesJar()\n  withJavadocJar()\n}\n"
+        )
+        files = gradle(PLATFORM + block)
+    else:
+        block = "java {\n  toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }\n  sourceCompatibility = JavaVersion.VERSION_21\n  withSourcesJar()\n}\n"
+        files = kts(KTS_PLATFORM + block)
+    graph = graph_of(make_repo(files))
+    assert len(graph.test_ids) == len(LISTED5) + 1, reason_of(graph)
+
+
+def two_projects(script_of_b: str, root: str = "") -> dict[str, str]:
+    files = {"settings.gradle": "rootProject.name = 'root'\ninclude 'a', 'b'\n", "build.gradle": root, "gradle.properties": "org.gradle.offline=true\n"}
+    files.update({f"a/{rel}": text for rel, text in junit5_files().items() if rel != "pom.xml"})
+    files["a/build.gradle"] = PLATFORM
+    files["b/build.gradle"] = PLATFORM + script_of_b
+    files["b/src/main/java/com/acme/B.java"] = "package com.acme;\npublic class B { }\n"
+    return files
+
+
+REACHES_ANOTHER_PROJECT = [
+    "configure(findProject(':a')) { test { enabled = false } }\n",
+    "tasks.getByPath(':a:test').enabled = false\n",
+    "configure(getRootProject().subprojects) { test { exclude '**/CartTest*' } }\n",
+    "project(':a') { test { enabled = false } }\n",
+    "allprojects { test { enabled = false } }\n",
+    "subprojects { test { filter { excludeTestsMatching 'CartTest' } } }\n",
+    "rootProject.project('a').tasks.test.enabled = false\n",
+    "gradle.taskGraph.whenReady { graph -> graph.allTasks.each { if (it.path == ':a:test') it.enabled = false } }\n",
+    "evaluationDependsOn(':a')\n",
+    "apply from: '../other.gradle'\n",
+]
+
+
+@needs_parser
+@pytest.mark.parametrize("statement", REACHES_ANOTHER_PROJECT)
+def test_a_statement_ripple_does_not_read_in_one_project_of_a_multi_project_build_leaves_the_other_projects_without_an_id(make_repo, statement):
+    """cases/n_gm_configure, n_gm_getbypath, n_gm_configure_root of the second review: the script of `b` disables or filters the tests of `a`.
+    Whichever script says what ripple does not read, the other projects' ids are unproven and the reason says so."""
+    graph = graph_of(make_repo(two_projects(statement)))
+    assert graph.test_ids == {}, sorted(graph.test_ids.values())
+    text = reason_of(graph)
+    assert "of b of a multi-project build says `" in text and "may configure other projects" in text, text
+
+
+@needs_parser
+def test_a_multi_project_build_whose_every_script_is_read_keeps_the_ids_of_each_project(make_repo):
+    graph = graph_of(make_repo(two_projects("test { maxParallelForks = 2 }\n")))
+    assert len(graph.test_ids) == len(LISTED5) + 1 and all(i.startswith("a/") for i in graph.test_ids.values()), reason_of(graph)
+
+
+# a plugin that only <pluginManagement> names is not applied
+
+MANAGED_ONLY = "<pluginManagement><plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>versions-maven-plugin</artifactId><version>2.17.1</version></plugin></plugins></pluginManagement>"
+
+
+@needs_parser
+def test_a_plugin_only_in_plugin_management_is_not_applied_and_leaves_the_ids(make_repo):
+    """cases/n_mm_pm_versions: an ordinary parent pins `versions-maven-plugin` in pluginManagement and no <plugins> uses it: `mvn test` never runs it."""
+    graph = graph_of(make_repo(with_pom(build=MANAGED_ONLY)))
+    assert len(graph.test_ids) == len(LISTED5), reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "build,part",
+    [
+        (MANAGED_ONLY + "<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>versions-maven-plugin</artifactId></plugin></plugins>", "versions-maven-plugin"),
+        ("<pluginManagement><plugins><plugin><artifactId>maven-surefire-plugin</artifactId><configuration><includes><include>Nothing</include></includes></configuration></plugin></plugins></pluginManagement>", "includes"),
+        ("<pluginManagement><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><skip>true</skip></configuration></plugin></plugins></pluginManagement>", "compiler plugin's <skip>"),
+        ("<pluginManagement><plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>x-maven-plugin</artifactId><extensions>true</extensions></plugin></plugins></pluginManagement>", "as an extension"),
+    ],
+)
+def test_a_managed_plugin_the_lifecycle_or_a_plugins_block_applies_is_still_read(make_repo, build, part):
+    graph = graph_of(make_repo(with_pom(build=build)))
+    assert graph.test_ids == {} and part in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+def test_a_managed_plugin_of_a_packaging_whose_lifecycle_ripple_does_not_list_is_still_read(make_repo):
+    graph = graph_of(make_repo(with_pom(build=MANAGED_ONLY, packaging="<packaging>maven-plugin</packaging>")))
+    assert graph.test_ids == {} and "versions-maven-plugin" in reason_of(graph), reason_of(graph)
+
+
+# Gradle 8 runs the JUnit Platform without the launcher in the dependencies, Gradle 9 does not
+
+NO_LAUNCHER = PLATFORM.replace("  testRuntimeOnly 'org.junit.platform:junit-platform-launcher'\n", "")
+
+
+def pinned(version: str, kind: str = "bin") -> dict[str, str]:
+    return {"gradle/wrapper/gradle-wrapper.properties": f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-{kind}.zip\n", "gradlew": "#!/bin/sh\n"}
+
+
+@needs_parser
+@pytest.mark.parametrize("version,kind", [("8.10.2", "bin"), ("8.10.2", "all"), ("7.6.4", "bin"), ("8.0-rc-1", "bin")])
+def test_a_gradle_script_without_the_launcher_keeps_its_ids_when_the_wrapper_pins_gradle_before_9(make_repo, version, kind):
+    """cases/g8_nolauncher: Gradle 8.10.2 runs and fails both tests with the launcher missing from the dependencies (a deprecation, not an error)."""
+    graph = graph_of(make_repo({**gradle(NO_LAUNCHER), **pinned(version, kind)}))
+    assert len(graph.test_ids) == len(LISTED5) + 1, reason_of(graph)
+
+
+@needs_parser
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},  # no wrapper: check takes the `gradle` on PATH, whose version is not known
+        pinned("9.0.0"),
+        pinned("9.9.1", "all"),
+        {"gradle/wrapper/gradle-wrapper.properties": "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.10.2-bin.zip\n"},  # no gradlew: check does not use it
+        {"gradle/wrapper/gradle-wrapper.properties": "distributionUrl=file\\:///x/custom-distribution.zip\n", "gradlew": "#!/bin/sh\n"},
+        {"gradlew": "#!/bin/sh\n"},  # no properties
+    ],
+    ids=["no-wrapper", "gradle-9.0", "gradle-9.9.1-all", "no-gradlew", "unreadable-url", "no-properties"],
+)
+def test_a_gradle_script_without_the_launcher_keeps_its_reason_when_the_gradle_that_runs_is_9_or_not_known(make_repo, extra):
+    graph = graph_of(make_repo({**gradle(NO_LAUNCHER), **extra}))
+    assert graph.test_ids == {} and "junit-platform-launcher" in reason_of(graph), reason_of(graph)
+
+
+@needs_parser
+def test_the_fingerprint_holds_the_wrapper_files_because_they_decide_whether_the_launcher_is_needed(make_repo):
+    repo = make_repo({**gradle(NO_LAUNCHER), **pinned("8.10.2")})
+    assert {"gradlew", "gradle/wrapper/gradle-wrapper.properties"} <= set(cache.fingerprint(repo, JAVA))
+    before = len(graph_of(repo).test_ids)
+    (repo / "gradle/wrapper/gradle-wrapper.properties").write_text("distributionUrl=https\\://services.gradle.org/distributions/gradle-9.9.1-bin.zip\n")
+    assert before > 0 and graph_of(repo).test_ids == {}
+
+
+GRADLE8 = os.environ.get("RIPPLE_TEST_GRADLE8") or next(iter(sorted(glob.glob("/tmp/java-inv-gradle/gradle-8.*/bin/gradle"))), None)
+GRADLE8_HOME = os.environ.get("RIPPLE_TEST_GRADLE8_HOME", "/tmp/java-inv-gradle/home")
+
+
+def gradle8_skip() -> tuple[str | None, str | None]:
+    from gradle_check_support import gradle8_java
+
+    home, problem = gradle8_java()
+    if problem is not None:
+        return home, problem
+    if GRADLE8 is None or not Path(GRADLE8).exists():
+        return home, "no Gradle 8 (set RIPPLE_TEST_GRADLE8 to a gradle binary)"
+    if not (Path(GRADLE8_HOME) / "caches" / "modules-2" / "files-2.1" / "org.junit.jupiter" / "junit-jupiter" / "5.11.3").is_dir():
+        return home, f"no Gradle 8 cache with JUnit 5.11.3 at {GRADLE8_HOME} (set RIPPLE_TEST_GRADLE8_HOME)"
+    return home, None
+
+
+@needs_parser
+def test_gradle_8_runs_the_junit_platform_without_the_launcher_dependency_so_each_id_runs_one_test_and_breaks_with_the_symbol(monkeypatch, tmp_path):
+    """The wrapper of a repo pins Gradle 8.10.2 and the script has no junit-platform-launcher: measured on a real Gradle 8.10.2 (the repo's `gradlew` is
+    a one-line script that runs it, as a wrapper runs the Gradle it pins)."""
+    home, problem = gradle8_skip()
+    if problem is not None:
+        if REQUIRE_GRADLE:
+            pytest.fail(f"RIPPLE_REQUIRE_LIVE_GRADLE=1 but the live Gradle 8 test cannot run: {problem}", pytrace=False)
+        pytest.skip(problem)
+    monkeypatch.setenv("JAVA_HOME", home)
+    monkeypatch.setenv("PATH", f"{home}/bin:{os.environ['PATH']}")
+    monkeypatch.setenv("GRADLE_USER_HOME", GRADLE8_HOME)
+    for name in ("GRADLE_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS"):
+        monkeypatch.delenv(name, raising=False)
+    files = {**gradle(NO_LAUNCHER), **pinned("8.10.2"), "gradlew": f"#!/bin/sh\nexec '{GRADLE8}' \"$@\"\n"}
+    repo = write_gradle(tmp_path / "repo", files)
+    (repo / "gradlew").chmod(0o755)
+    graph = graph_of(repo)
+    ids = sorted(set(graph.test_ids.values()))
+    assert len(ids) == len(LISTED5) + 1, reason_of(graph)
+    pick = [i for i in ids if any(k in i for k in ("CartChecks", "CartTest.adds", "usesHelper"))]
+    assert len(pick) >= 3
+    for given in pick:
+        result = run_check(repo, [given], timeout=900)
+        assert one_method_ran(result, given) and result["counts"]["passed"] == 1, (given, result)
+    (repo / MAIN).write_text((repo / MAIN).read_text().replace(*BREAK))
+    broken = run_check(repo, pick, timeout=900)
+    assert broken["passed"] is False and broken["failure_count"] >= len(pick), broken

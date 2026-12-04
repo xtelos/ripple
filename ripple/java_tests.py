@@ -112,6 +112,7 @@ INERT_PLUGINS = {
         "maven-failsafe-plugin", "maven-jxr-plugin", "maven-surefire-report-plugin",
     )
 } | {("org.jacoco", "jacoco-maven-plugin")}  # fmt: skip
+LIFECYCLE_PLUGINS = {("org.apache.maven.plugins", name) for name in ("maven-resources-plugin", "maven-compiler-plugin", "maven-surefire-plugin")}  # (what `mvn test` binds for a jar)
 PACKAGINGS = {"", "jar", "war", "ejb", "maven-plugin", "bundle"}  # (the packagings whose lifecycle ends in the default `test` phase of surefire)
 POM_ELEMENTS = {
     "modelVersion", "groupId", "artifactId", "version", "packaging", "name", "description", "url", "inceptionYear", "organization", "licenses",
@@ -341,6 +342,38 @@ class JavaTestCollection:
             memo[fqn] = seen
         return memo[fqn]
 
+    def _down(self, fqn: str) -> set[str]:
+        """The repo classes and interfaces below a class, any depth: every type that has it among its bases (Graph.bases, turned round)."""
+        memo = self.__dict__.setdefault("_down_memo", {})
+        if fqn not in memo:
+            subs = self.__dict__.get("_subs")
+            if subs is None:
+                subs = self.__dict__["_subs"] = {}
+                for sub, bases in self.graph.bases.items():
+                    for base in bases:
+                        subs.setdefault(base, []).append(sub)
+            seen, stack = set(), [fqn]
+            while stack:
+                for sub in subs.get(stack.pop(), ()):
+                    if sub not in seen:
+                        seen.add(sub)
+                        stack.append(sub)
+            memo[fqn] = seen
+        return memo[fqn]
+
+    def _may_run_on(self, receiver: str, owner: str) -> bool:
+        """Whether a call on a receiver of the repo type `receiver` may run a method that `owner` declares: the object is a `receiver` or a type
+        below it, and the method it runs is its own, or one it inherits from a type above it, which can be a class that has nothing to do with
+        `receiver` (`Impl extends Base implements Sink`: a `Sink`'s `put` runs `Base.put`)."""
+        memo = self.__dict__.setdefault("_run_memo", {})
+        reach = memo.get(receiver)
+        if reach is None:
+            reach = memo[receiver] = set()
+            for sub in (receiver, *self._down(receiver)):
+                reach.add(sub)
+                reach |= self._up(sub)
+        return owner in reach
+
     def _may_be_external(self, fqn: str, ext: str) -> bool:
         """Whether an instance of the repo class `fqn` may also be of the external type `ext`: one of the external supertypes of the class or of a
         repo class above it is `ext`, or is below it in the JDK table (java_jdk lists every supertype of a table type), or is not a type the table
@@ -377,8 +410,10 @@ class JavaTestCollection:
     def _compatible(self, proof: tuple, sid: str) -> bool:
         """Whether an unresolved call may run the method `sid` that has the call's name, as far as the call's own reason proves it: the reasons the
         resolver writes name the receiver's type (`N overloads of m on C take n arguments`, `m is not declared on C ..`, `an external supertype of C
-        may declare another m taking n arguments`, `m on E: a repo class that may be one declares m`) or the number of arguments, and the call can
-        only run a method of that type, one it inherits, one a subtype overrides, or of a repo class that may be an E, taking that many arguments.
+        may declare another m taking n arguments`, `m on E: a repo class that may be one declares m`) or the number of arguments. The object is of
+        that type or a type below it, so the call can run a method of that type, one it inherits, one a subtype declares, and one a subtype inherits
+        from a class unrelated to the type (`Impl extends Base implements Sink`); or, for an E, a method of a repo class that may be an E or of a
+        class above one; taking that many arguments. A candidate is dropped only when no type the object may be has it.
         Any other reason (a receiver that is an untyped lambda parameter, the result of a call outside the repo, a type variable) proves nothing and
         the name decides, as does a constructor or a class (an unresolved `new`)."""
         receiver, external, arguments = proof
@@ -400,10 +435,11 @@ class JavaTestCollection:
         if arguments is not None and not (arguments == len(names) or (names and names[-1].endswith("...") and arguments >= len(names) - 1)):
             return False
         if receiver is not None and owner in self.graph.bases:
-            if receiver in self.graph.bases and not (owner == receiver or receiver in self._up(owner) or owner in self._up(receiver)):
+            if receiver in self.graph.bases and not self._may_run_on(receiver, owner):
                 return False
-        if external is not None and external != "java.lang.Object" and owner in self.graph.bases and not self._may_be_external(owner, external):
-            return False
+        if external is not None and external != "java.lang.Object" and owner in self.graph.bases:
+            if not any(self._may_be_external(x, external) for x in (owner, *self._down(owner))):  # (a class below the owner inherits the method)
+                return False
         return True
 
     # -- the question --
@@ -621,6 +657,9 @@ def build_files(repo: Path, sources: list[Path]) -> list[str]:
                 break
             current = current.parent
     look(repo)
+    for rel in ("gradlew", "gradle/wrapper/gradle-wrapper.properties"):  # which Gradle check runs decides whether the build needs the JUnit launcher
+        if (repo / rel).is_file():
+            found.add(rel)
     for rel in _build_source_files(repo):  # a buildSrc (its existence refuses the Gradle build, whatever it holds) changes the ids
         found.add(rel)
     for rel in sorted(found):  # poms the files above reach by <relativePath>, <module> or a Gradle include
@@ -719,13 +758,13 @@ GRADLE_TEST_STATEMENTS = {  # inside the test task: the statements that do not c
     "maxParallelForks": "value", "forkEvery": "value", "failFast": "value", "minHeapSize": "value", "maxHeapSize": "value",
     "jvmArgs": "value", "systemProperty": "value", "systemProperties": "value", "environment": "value", "workingDir": "value",
 }  # fmt: skip
+GRADLE_TOOLCHAIN_VALUES = {"languageVersion", "vendor", "implementation"}  # (`languageVersion = JavaLanguageVersion.of(21)`, Kotlin's `languageVersion.set(..)`)
 GRADLE_COMPILE_OPTIONS = {"encoding", "release", "compilerArgs", "deprecation", "debug", "fork", "incremental", "warnings", "verbose"}
 GRADLE_CALLS = {
     "file", "uri", "project", "platform", "enforcedPlatform", "gradleApi", "localGroovy", "listOf", "setOf", "arrayOf", "mutableListOf",
     "JavaLanguageVersion.of",
 }  # fmt: skip
 GRADLE_DOTTED_VALUES = ("JavaVersion.", "libs.", "TestLogEvent.", "TestExceptionFormat.", "JavaLanguageVersion.", "org.gradle.api.JavaVersion.")
-GRADLE_ELSEWHERE = {"project", "rootProject", "allprojects", "subprojects", "gradle", "parent"}  # a statement with this head may configure another project
 TEST_TASK = re.compile(r"tasks\.test|test|tasks\.(?:named(?:<Test>)?|getByName)\('test'\)|tasks\.withType(?:<Test>|\(Test(?:\.class)?\))(?:\(\))?(?:\.configureEach)?")
 COMPILE_TASK = re.compile(r"tasks\.withType(?:<JavaCompile>|\(JavaCompile(?:\.class)?\))(?:\(\))?(?:\.configureEach)?|compileJava|compileTestJava|tasks\.compileJava|tasks\.compileTestJava")
 GRADLE_WORD = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
@@ -900,8 +939,7 @@ def _gradle_statements(text: str) -> list[GStmt]:
 
 class GradleScript:
     """A build script read against the shapes ripple knows (see above): the plugins it applies, the test frameworks it names, the dependencies
-    it declares, and the first statement that is not on the list (`unknown`: the statement and the one it sits in), `elsewhere` when that
-    statement may configure another project."""
+    it declares, and the first statement that is not on the list (`unknown`: the statement and the one it sits in)."""
 
     def __init__(self, text: str):
         self.text = text
@@ -910,16 +948,14 @@ class GradleScript:
         self.coordinates: list[str] = []
         self.jupiter_line = False
         self.unknown: tuple[str, str] | None = None
-        self.elsewhere = False
         try:
             self.root(_gradle_statements(text))
         except RecursionError:  # a script nested deeper than any build is
             self.refuse("a script nested too deeply to read", "", None)
 
-    def refuse(self, text: str, where: str, head: str | None) -> None:
+    def refuse(self, text: str, where: str, head: str | None) -> None:  # (the first statement ripple does not read; `head` is no longer looked at)
         if self.unknown is None:
             self.unknown = (text, where)
-            self.elsewhere = head in GRADLE_ELSEWHERE
 
     # -- values: the atoms a statement may hold --
 
@@ -1015,7 +1051,7 @@ class GradleScript:
             elif head == "testing" and stmt.block is not None and shape == "testing":
                 self.testing_block(stmt)
             elif head == "java" and stmt.block is not None and shape == "java":
-                self.literal_block(stmt, stmt)
+                self.java_block(stmt)
             elif head in GRADLE_LITERAL_BLOCKS and stmt.block is not None and shape == head:
                 self.literal_block(stmt, stmt)
             elif head is not None and re.fullmatch(r"ext\.\w+", head) and self.assignment_ok(stmt):
@@ -1050,6 +1086,22 @@ class GradleScript:
                     self.literal_block(child, outer, special)
             elif not self.assignment_ok(child):
                 self.refuse(child.text, outer.text, child.head)
+
+    def java_block(self, stmt: GStmt) -> None:
+        """`java { toolchain { languageVersion = JavaLanguageVersion.of(21) }; sourceCompatibility = ..; withSourcesJar() }`: the shapes of the Java
+        extension that say which JDK compiles and what jars are built. The extension also holds `sourceSets`, where `test { java { exclude .. } }`
+        (and `srcDirs`, `include`, `setSrcDirs`) chooses the classes the test task finds, so nothing else is read as harmless."""
+        for child in stmt.block or ():
+            if child.head == "toolchain" and child.block is not None and child.shape() == "toolchain":
+                for line in child.block:
+                    if (line.head or "").split(".")[0] not in GRADLE_TOOLCHAIN_VALUES or not self.assignment_ok(line):
+                        self.refuse(line.text, child.text, line.head)
+            elif child.head in ("sourceCompatibility", "targetCompatibility") and self.assignment_ok(child):
+                continue
+            elif child.head in ("withSourcesJar", "withJavadocJar") and child.block is None and self.assignment_ok(child):
+                continue
+            else:
+                self.refuse(child.text, stmt.text, child.head)
 
     def repository(self, child: GStmt, outer: GStmt) -> bool:
         return child.head in ("mavenCentral", "mavenLocal", "google", "gradlePluginPortal", "jcenter") and child.block is None
@@ -1269,14 +1321,31 @@ class Build:
         for directory in directories:
             self.gradle[directory] = self._gradle_project(directory, multi=len(directories) > 1)
         for directory, script in self.scripts.items():
-            if script.unknown is not None and (len(directories) > 1 and (not directory or script.elsewhere)):
+            if script.unknown is not None and len(directories) > 1:  # (any statement ripple does not read may reach another project: `configure(..)`, a task path, a hook)
                 statement, outer = script.unknown
                 self.refusal = (
                     f"the build script of {directory or 'the root project'} of a multi-project build says `{statement}`"
                     + (f" (in `{outer}`)" if outer else "")
-                    + ", which may configure other projects or tasks, and ripple does not read that"
+                    + ", which may configure other projects or their tasks (`project(..)`, `configure(..)`, `allprojects`, a task path), and ripple does not read that"
                 )
                 return
+
+    def _wrapper_before_9(self) -> bool:
+        """Whether `check` will run a Gradle older than 9: the repo has a `gradlew` (the one check prefers, gradle_check.choose_tool) and the
+        wrapper properties pin a distribution `gradle-<major>.<minor>-bin|all.zip` of major 8 or below. Without a wrapper check takes the `gradle`
+        on PATH, whose version ripple does not know; a distribution it cannot read is not known either."""
+        memo = self._memo.get("wrapper<9")
+        if memo is None:
+            memo = False
+            try:
+                if (self.repo / "gradlew").is_file():
+                    text = (self.repo / "gradle" / "wrapper" / "gradle-wrapper.properties").read_text(encoding="utf-8", errors="replace")
+                    found = re.search(r"^distributionUrl\s*=\s*\S*?/gradle-(\d+)(?:\.\d+)*(?:-[\w.]+)*-(?:bin|all)\.zip\s*$", text, re.M)
+                    memo = found is not None and int(found.group(1)) < 9
+            except (OSError, ValueError):
+                memo = False
+            self._memo["wrapper<9"] = memo
+        return bool(memo)
 
     def _script(self, directory: str) -> GradleScript | str:
         """The script of a project read against the shapes ripple knows, or why there is none."""
@@ -1320,7 +1389,7 @@ class Build:
         dependencies = " ".join(script.coordinates)
         engine = bool(re.search(r"junit-jupiter(?![\w\-])|junit-jupiter-engine", dependencies)) or script.jupiter_line
         vintage = "junit-vintage-engine" in dependencies
-        launcher = "junit-platform-launcher" in dependencies or script.jupiter_line  # (Gradle 9 cannot start the test task without it: `useJUnitJupiter` adds it)
+        launcher = "junit-platform-launcher" in dependencies or script.jupiter_line or self._wrapper_before_9()  # (Gradle 9 cannot start the test task without it: `useJUnitJupiter` adds it; Gradle 8 loads its own)
         if framework == "platform" and engine and not launcher:
             why = f"the build script of {where} uses the JUnit Platform and ripple does not see junit-platform-launcher in its dependencies, without which Gradle 9 cannot start the test task"
             return (None, why, why)
@@ -1382,15 +1451,16 @@ class Build:
         return [p for p in (profiles if profiles is not None else ()) if _local(p.tag) == "profile" and self.jc._child(p, "activation") is not None]
 
     def _plugins_of(self, pom):
-        """Every <plugin> the build of a pom (and of a profile that may be on) names, managed or not."""
+        """(plugin, whether it is only managed) for every <plugin> the build of a pom (and of a profile that may be on) names, in <plugins> or in
+        <pluginManagement>."""
         jc = self.jc
         for holder in (pom, *self._live_profiles(pom)):
             build = jc._child(holder, "build")
             if build is None:
                 continue
-            for parent in (build, jc._child(build, "pluginManagement")):
+            for parent, managed in ((build, False), (jc._child(build, "pluginManagement"), True)):
                 plugins = jc._child(parent, "plugins") if parent is not None else None
-                yield from (p for p in (plugins if plugins is not None else ()) if _local(p.tag) == "plugin")
+                yield from ((p, managed) for p in (plugins if plugins is not None else ()) if _local(p.tag) == "plugin")
 
     def _properties_of(self, pom) -> dict[str, str]:
         found: dict[str, str] = {}
@@ -1559,9 +1629,18 @@ class Build:
             found = re.fullmatch(r"\$\{([\w.\-]+)\}", text.strip())
             return properties.get(found.group(1), "") if found else text.strip()
 
+        def key_of(plugin) -> tuple[str, str]:
+            return jc._text(plugin, "groupId") or "org.apache.maven.plugins", jc._text(plugin, "artifactId")
+
+        # <pluginManagement> only fixes the version and settings of a plugin some <plugins> (or the lifecycle) applies: one that no pom of the chain
+        # lists in <plugins> and a jar module's `mvn test` does not bind (resources, compiler, surefire) never runs. Another packaging binds others.
+        applied = {key_of(p) for _path, pom in chain for p, only_managed in self._plugins_of(pom) if not only_managed} | LIFECYCLE_PLUGINS
+        jar_lifecycle = jc._text(chain[0][1], "packaging") in ("", "jar")
         for _path, pom in chain:
-            for plugin in self._plugins_of(pom):
-                artifact, group = jc._text(plugin, "artifactId"), jc._text(plugin, "groupId") or "org.apache.maven.plugins"
+            for plugin, only_managed in self._plugins_of(pom):
+                if only_managed and jar_lifecycle and key_of(plugin) not in applied and jc._text(plugin, "extensions") != "true":
+                    continue
+                group, artifact = key_of(plugin)
                 if jc._text(plugin, "extensions") == "true":
                     return (f"a pom of {where} loads {group}:{artifact} as an extension, which can change the lifecycle itself", None, None)
                 if (group, artifact) == ("org.apache.maven.plugins", "maven-surefire-plugin"):

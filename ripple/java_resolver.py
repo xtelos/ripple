@@ -1714,8 +1714,9 @@ class JavaResolver:
             return self.record(("ext", "super(...) into external base"), caller, n, "super", t)
         self.record(("ext", "super(...) into java.lang.Object"), caller, n, "super", t)
 
-    def implicit_super(self, t: JavaType, at, caller: str) -> None:
-        """The `super()` that nobody wrote (JLS 8.8.7, 8.8.9): a constructor whose body starts with neither `this(...)` nor `super(...)`
+    def implicit_super(self, t: JavaType, at, caller: str, unread: bool = False) -> None:
+        """The `super()` that nobody wrote (JLS 8.8.7, 8.8.9): a constructor whose body has neither `this(...)` nor `super(...)` (JDK 25 lets
+        statements come before one: any such call, anywhere in the body, means no implicit one)
         calls the superclass's constructor that takes no arguments, and a class with no constructor has one that does only that (its
         symbol, the class's own, is what `new D()` calls: see `constructor`). It runs before anything the constructor says, and it is a call
         like the written one, so it is resolved like it: by `constructor`, among the constructors the subclass may call (a private one inside
@@ -1727,17 +1728,28 @@ class JavaResolver:
         if t.kind != "class" or t.dup:
             return
         repo_super = [x for x in self.supers_of(t) if isinstance(x, JavaType) and x.kind != "interface"]
-        if repo_super:
+        if unread and (repo_super or self.unresolved_superclass(t)):  # (a body the parser could not read: it may start with the call, and which one runs is not known)
+            self.record(("unres", f"super(): ripple could not read the body of {caller}, which may call this(...) or super(...) itself"), caller, at, IMPLICIT_SUPER, t)
+        elif repo_super:
             self.constructor(repo_super[0], [], at, IMPLICIT_SUPER, t, None, caller, protected_ok=True)
         elif self.unresolved_superclass(t):
             self.record(("unres", f"super(): the superclass of {t.fqn} could not be resolved"), caller, at, IMPLICIT_SUPER, t)
 
     @staticmethod
-    def starts_with_constructor_call(ctor: JavaMethod) -> bool:
-        """Whether the body of a constructor begins with `this(...)` or `super(...)` (a comment before it changes nothing)."""
-        body = ctor.node.child_by_field_name("body") if ctor.node is not None else None
-        first = next(iter(named(body)), None) if body is not None else None
-        return first is not None and first.type == "explicit_constructor_invocation"
+    def constructor_calls(body) -> str:
+        """What the body of a constructor says about `this(...)` and `super(...)`: "yes" when one is in it anywhere (JDK 25 allows statements
+        before it, so the first statement is not the only place; a comment before it changes nothing), "unread" when the parser could not read
+        some of the body (the pinned grammar turns a `super(a)` after a statement into an ERROR node and a MISSING `;`, and what it hid may be
+        such a call), else "no"."""
+        stack = [body]
+        while stack:
+            n = stack.pop()
+            if n.type in TYPE_DECLS or n.type == "class_body":
+                continue  # (a constructor of a local or anonymous class says what that class does)
+            if n.type == "explicit_constructor_invocation":
+                return "yes"
+            stack += n.named_children
+        return "unread" if body.has_error else "no"
 
     # ---- the walk -----------------------------------------------------------------------------------------------
 
@@ -1778,8 +1790,12 @@ class JavaResolver:
         if t.kind == "class":
             if t.ctors:
                 for ctor in t.ctors:
-                    if ctor.node is not None and ctor.node.child_by_field_name("body") is not None and not ctor.broken and not self.starts_with_constructor_call(ctor):
-                        self.implicit_super(t, ctor.node.child_by_field_name("body"), ctor.id)  # (javac puts the call on the line of the `{`)
+                    body = ctor.node.child_by_field_name("body") if ctor.node is not None else None
+                    if body is None or ctor.broken:
+                        continue
+                    calls = self.constructor_calls(body)
+                    if calls != "yes":
+                        self.implicit_super(t, body, ctor.id, unread=calls == "unread")  # (javac puts the call on the line of the `{`)
             else:
                 self.implicit_super(t, t.name_node or t.node, t.fqn)  # (and, for a class with no constructor, on the line of its name)
         body = next((c for c in t.node.named_children if c.type == "class_body"), None) if t.kind in ("anon", "enumconst") else t.node.child_by_field_name("body")
