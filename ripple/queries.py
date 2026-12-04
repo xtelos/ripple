@@ -649,6 +649,8 @@ class _Collections:
         """What a language's collection says the reached callers run in a test binary with no id (Go: go_tests.py), for the
         languages whose collection says anything; the others have no such method and add nothing."""
         by_language: dict[str, tuple[LanguageProfile, dict[str, int]]] = {}
+        for sid in targets:  # a symbol nothing calls by a resolved edge still has tests that reach it through calls ripple did not resolve
+            by_language.setdefault(_profile_of(self.graph.symbols[sid], self.profile).name, (_profile_of(self.graph.symbols[sid], self.profile), {}))
         for sid, hops in distance.items():
             profile = _profile_of(self.graph.symbols[sid], self.profile)
             by_language.setdefault(profile.name, (profile, {}))[1][sid] = hops

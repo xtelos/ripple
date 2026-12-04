@@ -99,7 +99,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import rs_modules
+from . import rs_modules, rs_tests
 from .model import Edge, Graph, Symbol, Unresolved
 from .profile import RUST, LanguageProfile
 from .rs_modules import STD_CRATES, Crate, Module, config_files, module_id  # noqa: F401 (the registry asks this module for these)
@@ -4863,5 +4863,6 @@ def read_repo(repo: Path, files: list[Path], skipped: list[str]) -> tuple[Index,
     graph.unread = sorted(set(unread))
     graph.skipped_dirs = skipped
     graph.modules.update({f: module_id(f) for f in sorted(read) if parsed.get(f)})
+    graph.test_ids, graph.tests_withheld = rs_tests.collect(repo, files, index, trees, parsed)
     graph._index()  # the edges were added after the graph was made: its caller and callee tables are built from them
     return index, graph

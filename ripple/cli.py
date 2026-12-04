@@ -40,6 +40,7 @@ from .languages import (
     with_warnings,
 )
 from .registry import LANGUAGES, default_language, join
+from .rs_tests import RUST_LIMITS
 
 MORE = "  ... and {n} more {what} not listed; raise --limit to see them"
 PARTIAL_EXIT = 3
@@ -244,10 +245,12 @@ def format_impact(result: dict) -> str:
     if result["omitted_tests"]:
         lines.append(MORE.format(n=result["omitted_tests"], what="tests"))
     if result.get("tests_not_listed"):  # Go: callers that look like tests and have no id check can run, with why
-        lines.append(f"callers that look like tests but have no id `check` can run ({len(result['tests_not_listed'])}), the reason after each:")
+        lines.append(f"tests and test-binary code that reach it or may, and are not in the list above ({len(result['tests_not_listed'])}), the reason after each:")
         lines += [f"  {t['symbol']}  {t['file']}:{t['line']}  {t['reason']}" for t in result["tests_not_listed"]]
     if result.get("tests_not_listed_omitted"):
         lines.append(MORE.format(n=result["tests_not_listed_omitted"], what="tests without an id"))
+    if any(file.endswith(".rs") for file in result["by_file"]) or any(".rs::" in t["node_id"] for t in result["tests"]):
+        lines.append(RUST_LIMITS)  # the lists above are not complete for Rust: this says where
     if result["more_beyond_depth"]:
         lines.append("more callers exist beyond this depth; raise --depth to see them")
     if result["possible_missed_callers"]:
@@ -353,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (("check", "run the test command once"), ("serve", "run the MCP server on stdio")):
         p = sub.add_parser(name, help=help_text)
         if name == "check":
-            p.add_argument("tests", nargs="*", help="test paths, pytest node ids, for Go a _test.go file or file_test.go::TestName[/subtest], for Rust a .rs file or file.rs::module::test_name (or the id impact lists, src/lib:tests::name), or for Java the id impact lists (com.acme.Cart.add()), a test .java file or a directory, to run instead of the whole suite")
+            p.add_argument("tests", nargs="*", help="test paths, pytest node ids, for Go a _test.go file or file_test.go::TestName[/subtest], for Rust a .rs file or file.rs::module::test_name (the id impact lists; the symbol id src/lib:tests::name is taken too), or for Java the id impact lists (com.acme.Cart.add()), a test .java file or a directory, to run instead of the whole suite")
         p.add_argument("--repo", default=".")
         p.add_argument(
             "--test-command",

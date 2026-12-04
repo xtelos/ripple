@@ -365,11 +365,11 @@ class Request:
 def normalize(repo: Path, tests: list[str]) -> list[str]:
     """The tests with each Rust symbol id as `impact` hands it out turned into the `file.rs::name` form.
 
-    `impact` lists a Rust test function among the callers to update (a Rust repo has no collected tests, so
-    its `tests` list is empty) as `<file path without .rs>:<name inside the file>`, `src/lib:tests::adds`, a
-    `mod.rs` folded into its directory (`src/net:tests::t_net`). That id names no path, so it is turned into
-    the file it is in: `src/lib.rs::tests::adds`. One that finds no file is left as it was, for the checks
-    that follow to refuse.
+    `impact` now lists the Rust tests that reach a symbol as `file.rs::module::name` (rs_tests.py), which this leaves as it is. A
+    test it names without an id (`tests_not_listed`, and an older `impact`'s answer) is a symbol id,
+    `<file path without .rs>:<name inside the file>`, `src/lib:tests::adds`, a `mod.rs` folded into its directory
+    (`src/net:tests::t_net`). That id names no path, so it is turned into the file it is in: `src/lib.rs::tests::adds`. One
+    that finds no file is left as it was, for the checks that follow to refuse.
     """
     root = repo.resolve()
     result = []
