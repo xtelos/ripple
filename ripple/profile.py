@@ -29,6 +29,7 @@ from .go_tests import GoTestCollection
 from .java_tests import JavaTestCollection
 from .model import Graph
 from .pytest_collection import PytestCollection
+from .rs_tests import RustTestCollection
 
 
 @dataclass(frozen=True)
@@ -427,7 +428,7 @@ RUST = LanguageProfile(
     allocator_name="",
     implicit_base="",
     has_universal_member=lambda name: False,
-    test_collection=NoTestCollection,
+    test_collection=RustTestCollection,  # the indexer decides which functions are tests (rs_tests.py), the graph holds the ids
     default_test_command=_no_rust_test_command,
     failure_prefixes=("---- ",),
 )

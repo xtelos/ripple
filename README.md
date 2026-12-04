@@ -44,7 +44,7 @@ Or from a terminal: `ripple index .`, then `ripple impact price_order`.
 |---|---|---|
 | `callers(symbol)` | Who calls this directly, with the file:line of each call site | yes |
 | `callees(symbol)` | What this calls, plus the calls ripple could not resolve and why | yes |
-| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go), and same-named call sites ripple could not rule out | yes |
+| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go; `file.rs::module::name` for Rust), and same-named call sites ripple could not rule out | yes |
 | `path(source, target)` | The shortest call chain from one symbol to another | yes |
 | `check(tests=None, lang=None)` | Runs the test command (default `python -m pytest -q`, using the repo's `.venv` or `venv` if present, for a repo with only Python files; `go test -json` in every module for a Go repo, see [Go](#go); `cargo test` in every top-level workspace for a Rust repo, see [Rust](#rust); `mvn test` for a Maven repo, see [Java](#java); a TypeScript-only repo, or `--lang typescript`, has no default; a repo of several languages is refused until `lang` names one, unless the server has a `--lang` or a test command), or just the given test paths (for Python, pytest node ids too; for Go, `file_test.go::TestName[/subtest]`; for Rust, a `.rs` file, a directory or `file.rs::module::test_name`; for Java, the id `impact` lists, a test `.java` file or a directory), and returns pass/fail, the summary line and the first failures, never the full log | no, it runs code |
 
@@ -319,6 +319,36 @@ its label (`TypeScript: 21 files`, `JavaScript: 1 file`).
 through one is unresolved with its reason, never an edge. That includes an ES import of a file that assigns
 `module.exports` or `exports.x` (Node gives it named exports), whose reason says the module is CommonJS.
 
+**An `import` the language rejects binds its name to nothing known, so no edge goes through it and no outer or global name answers for it.** An ESM
+`import` is valid only at the top level of a file. In a function or arrow body, a block, an `if` or a class static block every tool refuses it (Node 24,
+esbuild, rollup and tsc all stop on it), in every file kind, so a call through the name is unresolved ("the receiver is named like a name that an
+`import` binds where the language rejects it"), never outside the repo and never the function or global of the same name outside: the name is bound
+where the import is written. Ripple calls an import misplaced only where the syntax tree proves the place. Where a node that encloses the import holds a syntax error anywhere
+inside it (before or after the import, not only above it), or the tree root is `ERROR`, the import is read as written, because the grammar has lost the
+structure of a file that may be valid (`await orig<typeof import('./x')>()` in a `vi.mock` does that). That also reads `function g() { import { go } from './t'; go();
+const x = = 3 }` as written, a file no tool runs. An error inside the import statement itself decides nothing.
+
+**A type-only import is a type and never a value.** `import type { T }` and `import { type T }` hold no value, so a call, `new`, tag or base class written
+with the name is unresolved. For most of them that is the run: a ReferenceError in Node, in esbuild's bundle and in tsc's emit. Where a global has the same
+name (`import type { Request }` of an interface, then `new Request()`), TypeScript skips the alias and the global runs, which ripple does not know, so that
+answer is unresolved too, not "outside the repo". The name still finds its class wherever a type is written: an annotation (`let a: T`, a constructor
+parameter, a return type), `export { T }` and `export default T` through a barrel, `as U`, and in JavaScript (Flow) files as in TypeScript ones. A
+type-only export (`export type { T }`, `export { type T }`, a re-export of an `import type`) is kept for types, is no value for a call, and stops an
+`export *` from supplying the name. A name that some statement of the file also imports as a value, or declares (`var`, `let`, `function`), is not marked.
+The same holds for what the module declares itself: `export type { T }`, `export { T }` or `export interface T {}` of an interface, a type alias, a class, an
+enum, a namespace or a `declare`d name stops the star too, as tsc has it (an explicit export beats `export *`); the answer for the name is then the module's,
+and an interface, an alias or a `declare` is not followed, so unresolved. A name that the module also exports as a value (`export type { I } from './i'`
+beside `export function I() {}`, which tsc rejects and esbuild runs) is the value, and no type mark is put on it. In a list the grammar cannot read, a
+variable named `type` (`export { type, other }`, `export { type as go }`) is read as the variable and marks nothing.
+
+At the top level the tools disagree for a file that Node's CommonJS loader reads, and the table in `tests/test_js_rejected_imports.py` holds each
+run. A `.cts` file, and a `.ts` file under `"type": "commonjs"`, keep the edge: tsc and esbuild compile the `import` to a `require`, which is what the
+extension is for. A `.js` file under `"type": "commonjs"` keeps it too, although Node alone rejects it (Node's syntax detection applies only when the
+`package.json` has no `type`): a bundler or tsc compiles such a file, as it does a React app with `import` and no `type`, and ripple cannot tell it from
+a file only Node runs, so the edge may be wrong where nothing compiles the file. A `.cjs` file is the exception, and its `import` is unresolved, also for
+a name that a global has (`import { fetch } from './t.mjs'`: esbuild and tsc run the repo's `fetch`, Node rejects the file): the extension names the loader
+that rejects it, and no corpus tried holds one. That is a choice made for the cost of a lost edge, not a proof, because esbuild and tsc ran such a file.
+
 **An edge to an instance method means the class's own body gives that method.** `new C().m()`, a call on a value that is known to be
 a `C`, and `this.m()` are an edge to `C.m` when the class body in the file ripple reads says nothing else about `m`. When the body does,
 the call is unresolved, with the reason. The body says something else when:
@@ -392,6 +422,10 @@ edge to `C.m`: the plain `C.prototype.m = f` written in another file is one of t
   not read, and a class whose `extends` ripple cannot resolve (a CommonJS `class D extends B` with `B` from `require` is not known to be a
   subclass of `B`, so a field `m` of `D` is not seen from a call on a `B`). Their override of `m` is not an `override` edge.
 
+A class that declares `m()` and writes `m` on its own prototype in its own body gets the reason that says so: `'m' is declared as a method of C, and the
+class body also writes it on the class's own prototype (the constructor at main.js:3), which replaces the declared method when it runs`. A getter or setter of the name is said to be an accessor (a write to a getter alone throws, one to a
+setter calls it: nothing is replaced), and a name that is static or abstract, or not declared, says `is not declared by C as an instance method`. Writes from outside the body stay the accepted limit above.
+
 **Which file an import names** is the TypeScript compiler's answer where Node and the bundlers agree with it, and
 unresolved, with the reason, where they do not. The compiler tries every TypeScript extension (`.ts`, `.tsx`, then the
 directory's `index`) across all the places an alias names, and only then the JavaScript ones (`.js`, `.jsx`), for a
@@ -421,8 +455,17 @@ the repo: a file in a hidden directory or in the root `dist`, `build` or `env` (
 reason, as is a path that leaves the repo by `..` and walks back in (`../repo/a.mjs` from the root of `repo`, found on the file
 system, a link back in included), for either language. An entry of the repo whose name starts with two dots (`./..x/a.mjs`,
 `./..lib.mjs`) does not leave it and is read like any other relative path: the file at the root is an edge, one in a skipped
-directory is unresolved. A path that leaves for good, a JSON, CSS or image file, and a file of a package in `node_modules` are
-packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages). A
+directory is unresolved. A path that leaves for good, a JSON file, and a file of a package in `node_modules` are
+packages as before, by the same rule for a relative path and for an alias (`./data.json` and `@/data.json` are both packages).
+A written file of any other extension is a file of the repo that some tool runs: Node's require has a loader for `.js`, `.json` and
+`.node` only and runs every other extension as JavaScript (it ran `exports.marker = 1` in a `.txt`, `.svg`, `.png`, `.css`, `.html`,
+`.md`, `.graphql`, `.wasm`, `.json5` and `.JSON`, which it does not read as JSON, and loads a `.node` as a native addon), while esbuild
+loads `.css` and `.txt` as data and refuses `.svg`, `.png` and the rest, Vite makes an asset of images, text and CSS and reads
+`.graphql`, `.node` or `.json5` as JavaScript, and tsc resolves none. So `./data.txt`, `./logo.svg`, `./logo.png`, `./style.css` and
+`./data.JSON` are unresolved with a reason that names the file, for either language and for a bare name that `baseUrl` or `paths`
+reach; only `.json` is data to every tool. The cost is for the image or stylesheet import of a bundled app: a call through
+`import logo from './logo.svg'` was outside the repo and is unresolved now (a file under `node_modules`, and a bare package name, are
+packages as before). A
 relative import of a `.vue`, `.svelte` or `.astro` file, which ripple does not read, is unresolved (an alias that names one, or a
 file the walk skips, is too), and a path with no extension, or a directory's `/index`, that a resolver gives one (`.js`, `.d.ts`,
 `.vue`) to such a file names that file and is never "missing"; only a path that names nothing is. A relative specifier with a `?`,
@@ -457,8 +500,33 @@ extensionless import is unresolved when the
 tools name different code files: Vite and Rollup try `.mjs .js .mts .ts .jsx .tsx .json`, esbuild `.tsx .ts .jsx .js .css .json`, and Node's
 require (for a JavaScript importer, in the file and in the directory's index alike) `.js .json .node`, so `lib.jsx` beside `lib.js` (esbuild
 takes `lib.jsx`), `lib.ts` beside `lib.tsx` (esbuild takes `lib.tsx`) and `index.jsx` beside `index.json` (Node's require takes the JSON) name
-no one file. Not modelled: esbuild's refusal to add `.mjs`, `.mts`, `.cjs` and `.cts` (`lib.mjs` alone), and Node's require loading any
-other extension (`./data.txt`) as JavaScript, which keeps a written file of an extension no tool reads as code a package. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
+no one file. esbuild adds none of `.mjs`, `.mts`, `.cjs` and `.cts` to an extensionless path (`./lib` beside only `lib.mjs` fails to resolve),
+tsc and Node's require add none, Vite adds `.mjs` and `.mts` (after the path as written and before the directory) and, in `vite build`
+only, `.cjs` as the last thing it tries, and nothing adds `.cts`. So `./lib` beside only `lib.cjs` is unresolved (it was
+`missing`), beside only `lib.cts` it is still `missing`, and beside `lib.js` or a directory's index it keeps the edge. A `.mjs`
+or `.mts` beside the `.ts` a TypeScript importer names is a rival to it (Vite takes the module file, tsc and esbuild the `.ts`),
+where a `.js` beside a `.ts` is still read as the build output of it. An earlier `paths` target written as a JSON file
+(`"@/x": ["a/x.json", "b/x.js"]`) is the data file esbuild and tsc both load, so the import is a package (it was unresolved),
+unless an earlier target holds anything else (a directory, or a link from `node_modules` to a directory of the repo, a workspace package, whose
+files both tools load), or the target is a `.css`, `.txt` or `.svg` (esbuild loads or refuses it and tsc goes on to the later target) or a link to
+code, which stay unresolved. Only a target WRITTEN with the extension counts: tsc reads the extension of the target. A `.json` that the specifier
+or a `*` supplies (`"@/*": ["a/*"]` with `import '@/x.json'`, or `x.json` under `baseUrl`) is a name tsc adds an extension to, so with
+`resolveJsonModule` off (it is off under `node16` unless set) it loads an `x.json.ts` beside `x.json` where esbuild loads `x.json`: that import
+is unresolved, as it was before. A link from `node_modules` to a directory of the repo (`node_modules/foo` to `packages/foo`) behind a `paths`
+target is repo code to esbuild and tsc, so it is unresolved and no longer a package, with or without a JSON target behind it. A directory
+written with a trailing slash (`./lib/`, `../lib/`), or as `.`,
+`./`, `..` or `../`, is the directory's index file to Node's require, esbuild and the compiler, and Vite (its dev server and `vite build`)
+tries the file of the directory's name first: it loads `lib.js`, `lib.mjs`, `lib.mts`, `lib.ts` or `lib.json` for `./lib/`, beside
+`lib/index.js` too, and `src.js` beside the directory `src` for `.` and `..`, and a link to a file outside the repo counts as that file (the
+bundlers load it). `vite build` also loads `lib.cjs`, but as the last thing it tries, after the directory's index, so a `lib.cjs` beside a
+directory that has its index changes nothing (`./lib/`, `.` and `..` keep the edge) and one beside no directory is the open case. So where such a
+file is beside the directory the import is unresolved and names both files (`./lib/` beside only `lib.mjs` was `missing`, and beside
+`lib.js` and `lib/index.js` an edge to the index), and `./lib/` beside only `lib.cts` is still `missing`. A written `./lib.js/` is `lib.ts` to
+Vite (`.jsx` is `lib.tsx`, `.mjs` is `lib.mts`, `.cjs` is `lib.cts`), for an importer of either language, and the file itself where it exists. A
+directory with only its index (`./lib/`, `.`, `..`) keeps its edge. A `paths` target written with a trailing slash (`"@/x": ["a/lib/"]`) is read
+the same way, with esbuild in Vite's place: it loads `a/lib.js` first where tsc takes `a/lib/index.js`, but only where no earlier target holds a
+file for the path (`["b/x", "a/lib/"]` with a `b/x.js` is the edge to `b/x.js`, which both load). The reasons name a tool only for what it did:
+Node's require reads no `paths` and loads no `.ts` index, and where there is no directory the compiler and Node's require resolve nothing. A call through `exports`, `module` or `require` followed by a member (`exports.f()`, `module.exports.f()`,
 `require.main.exports.f()`, `new exports.C()`, `<exports.C />`, `process.mainModule.exports.f()`, `require.resolve(...)`)
 reaches the modules' own objects (this file's exports, the loader, the entry module), which ripple does not follow, so in a
 JavaScript or TypeScript file it is unresolved and never counted as outside the repo. Only a declaration of the name that gives
@@ -701,9 +769,25 @@ and so a method reached through its type) names nothing for that caller: the cal
 does not compile it. That holds on every way of writing the call: `d.Only(x)`, a dot import's `Only(x)`, a generic call
 (`Only[int](x)`, `d.Only[int](x)`), a conversion to the type (`d.T(x)`, `(*d.T)(x)`, `Box[int](x)`). It is not said when a file
 ripple could not read may declare the name, or when a dot import of a package outside the repo may bind it: the call is then
-unresolved for another reason, except that a generic call or conversion a library file writes through the name of a package with
-an unreadable file is, as before, not recorded at all. A name declared as one kind in a library file and as another in a test file is still read as one name with
-two meanings, so a call through it stays unresolved. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
+unresolved for another reason (a generic call or a conversion written through a package with an unreadable file, `d.X[int](1)` or
+`(*d.T)(nil)`, is open for that reason; it used to leave no record). A name declared as one kind in a library file of `d` and as
+another in a test file of `d` (a function in `d/f_linux.go`, a variable in `d/f_windows_test.go`) is the library one for a caller
+that cannot see the test file, so `d.F()` in `e` draws its edge, and a type declared in both is the library type for it; for a
+caller that may see the test file (`d`'s external test package, a library file `d`'s tests link) it is still a name with two
+meanings, so a call through it stays unresolved, and a generic call or a pointer conversion through a name that may be a
+function says so instead of leaving no record (a conversion to a type that is a type in every file it has runs no code and has no
+record). Whether a test binary of `d` may link a package is read under every module that can build `d`: `go test n/d` run from
+another module of the repo whose `go.mod` replaces `n` with the checkout reads `d`'s tests' imports under that module's replaces,
+so the union of what they link counts, and one that cannot be placed leaves the name open. A name written before a dot that a local,
+a parameter or a package-level name of the file is (`d.Z[k](1)` with `d` a value) is no package qualifier: the call is an element of
+a field called by index and says so, whatever `d.Z` the import has. A type that is an interface in a library file and a struct in a
+test file is an interface for the library caller, with no methods of its own. The type a result names (`func Mk() T` in
+`d/d.go`) is read from `d`'s own file, which has both declarations, so it stays one ambiguous type for every caller (a lost edge,
+never a wrong one). The type text that decides whether a type implements an interface reads a type `d.T` through the test files the
+file that writes it has: a type only `d`'s tests declare is no type of a package no test binary of `d` links, which no program
+builds, so no `implements` edge goes there. When what is left of the type after the hidden test files is declared in a file built
+on some builds only (a platform file, a build line), it says nothing about another file's build (`foo` here and `!foo` there are in
+no build together), so such a type gives no text and no interface shape: the edge is not drawn. In a directory with a file ripple could not read, a name declared in one of its `_test.go` files (an alias,
 a helper that `export_test.go` exports) is as sure for the external test package as for the package's own tests, and not
 sure for a library file or another directory's tests. Every memo is keyed on what the calling file changes about its answer
 (the declarations its build has, how a name reads in it), so a call's answer does not depend on which call was resolved
@@ -1039,21 +1123,44 @@ is never an edge (`CFG_UNKNOWN`). Where the impl is off the call finds another g
 An impl with no cfg, and one the call shares its cfg with, keep the edge. The same holds for the trait's own default method that the impl does not
 override: a `#[cfg(feature = "a")]` on `fn g` in the trait, called as `S::g()` where the impl writes no `g`, is no edge (cargo: `ext-blanket` with `a` off,
 the default with it on), and is one for a call under the same cfg or an identical predicate. A conditional trait (`#[cfg] trait Tr`) is no separate path: its
-impl is conditional too, and the impl's cfg refuses the call. A trait is certainly in scope at the call only if some way to it has no hop the call can
-exist without (`Index.reach_trait`): the ways are the name's own imports in the nearest scope that has a type of that name, else its globs, else the scope
-around a block, and each hop is an import (its own `#[cfg]`, then the name in the module its path goes to, recursively, so a `pub use` re-export in
-another module is read), or a glob (then the name in its module; a glob under a `#[cfg]` is refused by the lookup before this point). A hop under a `#[cfg]` is certain only if the
-call is under the same attribute or an identical predicate. A trait that is not certainly in scope is no edge (`CFG_UNKNOWN`; the lookup of the name reads a
-conditional import as the trait, which says what the name means, not that the trait is in scope). Compiled and run: `#[cfg(feature = "a")] use m::Tr;`
-with `S::g()` runs `Tr::g` with `a` on and the foreign `Ext::g` with it off, and so do the same re-export in a prelude behind an unconditional `use
-prelude::*;` and an unconditional `use r::Tr;` of a module that re-exports `Tr` under `a` and `Ext as Tr` under `not(a)`. A value item of the trait's name
-(`fn Tr() {}` in the calling function) is not a hop: the search goes on to the scope around it. Kept edges: an unconditional `use` or glob, however many
-unconditional re-exports it goes through; a conditional hop the call is under too; one whole way that is unconditional (two globs, or an explicit `use`
-beside a glob); the trait an enclosing impl writes. Every module a path goes through is a hop too (`Index.module_hop`, each prefix of the path): one
-under a `#[cfg]` that the call is not also under is not certain, so twin modules (`#[cfg(a)] mod r` with `#[cfg(not(a))] mod r`, also by `#[path]`
-files, also nested in a conditional module) make `use r::*;` and `use r::Tr;` refused (cargo: the foreign trait runs with `a` off), and so does a single
-conditional module (an edge lost where no build without it is a program). A glob under a `#[cfg]` is refused by the lookup before this point. What is
-not read: the visibility of a re-export, and the cfg of an ancestor of a module that the path does not name.
+impl is conditional too, and the impl's cfg refuses the call.
+A trait is in scope at the call only if there is one route to it of certain steps (`Index.trait_route`, which reads `cres`, `cpath` and `canon`), and
+that is a proof, not a search for any way that says yes. The route starts at the scope of the call (its block, the blocks around it, its module) and goes by a
+name the trait has (its own, or one a `use ... as` of the repo gave it, `trait_names`) that certainly means the trait there, or by a `use ... as _` of it
+(which names nothing, so nothing shadows it: any one certain way is enough, in the call's scopes or in a module a glob of them goes to). Every step is certain
+or the answer is unresolved with its reason: the item or import of the name, or the glob, is under no `#[cfg]` that the call is not under (the same attribute,
+or an identical plain predicate), and so is every `mod` on the path and each of that module's ancestors, and a dependency's crate root: a root file that begins
+with `#![cfg(..)]` (or a `cfg_attr` that adds a `cfg`) leaves the crate empty in some builds, so from another crate it is a conditional step (`#![no_std]`,
+`#![feature(..)]`, lints and docs are not); the name is one the module that writes the step can
+read (`pub`, `pub(crate)`, `pub(super)`, `pub(in path)`), and each glob on the way can read it from its own module, which a private import behind a `pub use
+q::*;` cannot; each prefix names exactly one module; an item or import of the name in a module on the route, a private one too, ends the search there (it
+shadows that module's globs); two globs that give the name two things, or twin items of one name, are no binding; a glob of a crate outside the repo, or of an
+enum, may bring the name and is unsure; a 2015 crate on the route is unsure (its `use` paths are read by other rules); a cycle of globs or imports is unsure
+(every question the walk asks that is in a cycle, a strongly connected set, answers unsure from whichever of them the walk begins, so the answer for a call does not
+depend on which call was asked first, and the walk is kept per scope and name and is linear in the size of the glob graph). Source ripple did not read is
+never "nothing": a `mod x;` that names no file, a file outside the walk or one the parser could not read, a module nested beyond `MAX_DEPTH`, and a `mod` whose
+`#[path]` a `cfg_attr` may set (the file ripple has is not certainly the one built) make that name unsure in the scope that declares it, whatever shadows it
+or whichever glob brings another of the name; a file the parser read with errors does the same for a name it finds nowhere; a segment of a path that is not found is
+unsure, and only the end of an import may be a name that is not in the type namespace (a function, a macro: `use f::T2;` of a function brings nothing, and
+that is nothing), when the module ripple read has it in another; an attribute macro written on a `use` may rewrite it to any import, so the scope's imports are
+unsure for a qualified path `<S as Tr>::g()` too (for `S::g()` the crate's impl taint refused it before). The root's `extern crate x as y;` names `y` in every
+module of the crate under its `#[cfg]`: with the cfg not held `y` is what the Cargo dependencies say, and where that is another crate, or two items give two
+crates, the name is unsure; an unconditional one (`extern crate self as app;`, `extern crate dep;`) is the crate it names. A binding that exists only under
+a `#[cfg]` changes nothing when it is what the name means without it (`use m::Tr;` beside a block's `#[cfg(a)] use crate::m::Tr;`, or `use p1::*;` beside
+`#[cfg(a)] use p2::*;` where both re-export `m::Tr`); with nothing else giving the name it is a name that exists only under the cfg, and the call is
+`CFG_UNKNOWN` unless it is under that cfg too. The same proof decides a trait written as a path (`<S as p::Tr>::f()`, `Tr::f(..)`: `trait_path_route`), which the
+lookup alone read through a conditional glob, a private name or a module under a `#[cfg]`. Compiled and run, with `m::Tr` and `impl Tr for S` called as
+`S::g()`: `use m::Tr as T2;`, `use m::Tr as _;`, a `pub use` of either in a module behind `use r::*;`, and a chain of renames run the repo's impl with the feature
+off and on and are edges; under `#[cfg(feature = "a")]` beside `use extblanket::Ext;` under `not(feature = "a")` the foreign `Ext::g` runs with it off, and so
+do a module alias under twin cfgs (`#[cfg(a)] use r1 as q; #[cfg(not(a))] use r2 as q; use q::Tr;`), twin modules above the one that holds the import, a
+private `use` behind two globs, and a gated glob of the only way, none of which is an edge. A local item of an alias's name leaves the call unresolved
+(`TRAIT_NOT_VISIBLE`): the name means the item there. Edges the walk gives up that cargo agrees with (costs, each pinned in tests/test_rs_renamed_traits.py): a
+glob cycle beside the glob that gives the trait, two globs that give one name two things (one of them the trait), a glob of a crate outside the repo beside the one that gives
+it, twin gated re-exports beside an unconditional glob, a gated glob of twin modules, an `extern crate` written in a module other than the crate root (unsure: only
+the root's are read), and a cycle of globs that holds the way (`p1` and `p2` glob each other and `p1` has `pub use m::Tr as _;`: cargo runs the impl, ripple
+answers unresolved, as it does for the ordinary `use super::*;` beside a parent's `pub use child::*;`). A reason says a `#[cfg]` is why only when a gated binding can
+be the trait (or leads on to something that may be): twin structs of the alias's name, or a gated glob that brings an unrelated name, leave `TRAIT_NOT_VISIBLE`.
+CACHE_FORMAT -60.
 An impl whose header the parser could not read whole is read as unknown everywhere (`IMPL_HEADER_UNREAD`): `impl<u8> W<[u8; 2]>` declares a parameter named
 `u8`, which tree-sitter parses as an error with no generics, so ripple read `u8` as the primitive and `W::<[u16; 2]>::f()` got an edge to a trait impl where
 the inherent function runs. As a candidate, such an impl is compared with no type arguments; in its own body every path call is refused (`Self::f()`, a type
@@ -1196,6 +1303,129 @@ impl of a name for a type) and the one impl of a trait with no parameters that a
 target only when its impl is for every instantiation of the type or for the one the call writes, it is visible at the call
 and it is a function. Calls that happen with no call site (`Drop`, `Display` through `format!`, `?` through `From`,
 operators) are not edges, so a trait impl's method can show no callers.
+**Rust tests in `impact`.** A Rust test that reaches the symbol is listed under `tests` as `file.rs::module::name`, the form `check` takes
+(`a/src/lib.rs::tests::adds`, `a/tests/it.rs::it_adds`; a test in a file that is a module of its target is listed under that file, and
+the module path inside the file is part of the name). An id is given only when `cargo test --workspace` (what `check` runs with no
+arguments) builds and runs that function as a test and `check` takes the id and runs exactly that one test. It is checked
+against the real toolchain (`tests/test_rs_impact_tests.py`, a workspace of fixture crates with no dependencies): every id given is a test
+`cargo test -- --list` shows, `check` on it runs one test and it passes, and with the symbol broken it fails. The rules:
+
+- The attribute is the standard `#[test]` on a free function of a module, proven the standard one (no `use`, macro of the repo or
+  prelude of the crate that may replace it), written plainly or added by a `cfg_attr` whose condition is true in a test build. `#[should_panic]` is
+  listed (it runs, and fails when the code stops panicking). `#[ignore]` is not (cargo does not run it and `check` refuses it).
+- A `#[cfg(..)]` on the function, on a module around it, on its `mod x;` line or inside the module (`#![cfg(..)]`) is evaluated for
+  `test`, `not`, `all` and `any`. One that is false in a test build means cargo does not compile the function. One about a feature, the
+  platform or `debug_assertions` is not evaluated, and the test has no id. A `cfg_attr` whose condition is not known withholds the function
+  when its payload may add `test`, `ignore`, `path`, a `cfg` or an attribute macro, and not for a lint, `no_std` or `feature`.
+- Every attribute macro that makes tests is left out, not trusted: `#[tokio::test]`, `#[rstest]`, `#[test_case]`, `#[quickcheck]`,
+  anything whose last name has `test` in it, and an attribute macro beside `#[test]` (`#[serial]`). Ripple has not run the macro, and one
+  macro keeps the name libtest shows while another writes the test under a new one (`tests/test_rs_impact_tests.py` builds both).
+  This is where the cost is on a repo that tests with tokio. A test a `macro_rules!` or `proptest!` writes is no function in any
+  file: it is not a symbol, so it is neither listed nor named (a call in it that ripple cannot read shows under
+  `possible_missed_callers`). What `impact` cannot name at all is one list, below.
+- The target must be a lib, bin or test target with no `test = false` and no `harness = false` whose `required-features` are on by default
+  (an optional dependency that `default` names is a feature that is on), or an example whose table sets `test = true` (`cargo test`
+  builds the other examples and runs none of their tests). A bench is run by `cargo test` only when its table sets `test = true`: a bare
+  `check` runs it, but `check` takes no id and no file in a bench target, so its tests have no id. A build script is never run. The
+  `main` of a target with `harness = false` (a lib, a bin or a test target, and an example or a bench with `test = true`) is the test and
+  has no name: when a question reaches it, it is named with the file to pass to `check` (a bench has none to pass).
+- A crate root with `#![no_main]` (written, or added by a `cfg_attr` true in a test build; one a `cfg_attr` may add is withheld too) has no
+  libtest `main`: cargo fails to link its test binary or runs a `main` of its own that lists no tests, so its tests have no id. In a
+  module it does nothing.
+- The package must be a member of a workspace `cargo test --workspace` runs. One an `exclude` leaves out, a workspace of its own inside another's
+  directory, and one the members list does not name are named instead (`check` runs them only when asked for them).
+- A function the crate compiles twice has no id: the same file is a module of two targets (`src/util.rs` under both `lib.rs` and
+  `main.rs`, `tests/common/mod.rs` under two test files, a file that is a test target and a module of another) or of one target twice
+  (`#[path]`). `check` asks each target for the test and runs it in each, so one id would run two tests.
+- A signature rustc refuses (parameters, generics, `async`, `unsafe`) fails the test build of that crate, so no test of it has an id.
+  A `#[test]` on a method fails every build of its crate, and so of every crate that depends on it. A return type ripple cannot read as a
+  `Termination` (nothing, `()`, `!`, a path ending in `Result`, `ExitCode`) is left out for that function alone. A `#[test]` inside another
+  function's body is not collected by rustc and is named.
+- A path `check` cannot take (`::` in it, a name that starts with `-` or `@`), and a file that is not in the directory of its package.
+
+What has no id is said, never dropped: `tests_not_listed` holds each caller that looks like a test, with the reason, and it stays among the
+callers too (the CLI prints it). A test function that has an id is no longer a caller to update. On the corpora (index only, nothing
+built): rs-bat lists 406 tests and withholds 122 (87 under a cfg ripple does not evaluate, 30 under an attribute macro, 3 `#[ignore]`, 2
+`cfg_attr`), rs-fd 155 and 33 (30 cfg, 3 macro), rs-mini-redis 1 and 14 (all `#[tokio::test]`), rs-ripgrep 503 and 74 (37 `#[bench]`, 36
+cfg, 1 `#[ignore]`), rs-serde 402 and 9 (8 cfg, 1 macro). Every id of the five goes through `check`'s own reading of the sources as exactly one
+test target (1467 of 1467); nothing was built.
+
+Where no edge proves that a test reaches the symbol, `tests_not_listed` also names what may, with the reason:
+
+- a test (one with an id, or withheld), or a function that only a test binary holds, with a call ripple could not resolve whose last name is
+  the symbol's or a reached caller's (`wrapper()` under `#[serial]`, a call in the arguments of a macro of the file): the entry gives the call
+  site, why ripple could not resolve it and, for a test, its id or why it has none. A call is left out only where the call itself proves it is no
+  function of the repo: the value of an expression (`fs[0]()`, `(self.f)()`, `f()()`), a const or a static, a method call against a function,
+  and a bare name against an associated function (`Type::name` and `Self::name` are not bare). A name that a `let`, a parameter or a closure of
+  the function binds proves nothing: `let x = x();` calls the function `x` (the `let` takes effect after its own initializer, and the graph
+  holds no order of bindings), so such a call is named, and its entry says the binding may not be in effect there. `(w)()` is the call of `w`,
+  and `q.r#type()` the call of `type`. The graph keeps no dependency graph between the packages of a workspace, so a call of the same name in
+  a crate that cannot see the symbol's is named too. Beyond 40 such tests the entries become one line that says how many there are, how many
+  of those have no id (a bare `check` does not run some of those: an `#[ignore]`d test, a package outside the workspace) and to run every test.
+- a test (one with an id, or withheld) that reaches, by edges and up to 5 calls of the repo, a function with such a call, whatever the
+  function is (`fn helper() { let v = mk(); v.wrapper(); }` and `#[test] fn t() { helper(); }`; the helper may be in another crate): the entry
+  names the helper, the call site and how many calls lead to it. A function is visited again by a route with fewer calls behind it though a
+  longer total, so a route that used its 5 calls up does not hide a test that is 3 calls from another helper. The entries are one round: the
+  name of a function with such a call does not join the names looked for. The search is also run to a fixed point (the name of each such
+  function joins, until none is new), and the tests it reaches that are neither listed nor named by the round are counted in ONE more entry:
+  "N more tests may reach the symbol through two or more calls ripple could not resolve (the first is T, through the call C at F:L): run every
+  test", with how many have no id and that a bare `check` does not run some of those; folded into the counted line of 40 when that is there. Where
+  the repeating search adds nothing there is no such entry. It is counted and not named because it names the whole suite (on rs-ripgrep 36 of 50
+  symbols, a median of 519 tests).
+- a reached function that runs in a test binary and that no listed or withheld test is known to call, nor a function with a call of its
+  name that ripple could not resolve (a listed test's call `x.m()` counts: it may be `Fx::m`) (a suite driven through `dyn` or a generic,
+  a table of function pointers, a macro of the file, an `.init_array` static, the program of a `harness = false` target): the entry says
+  what to run, and what it says works. The graph holds no manifest, so a test binary is read off the path and the ids: a path with a `tests`
+  directory (or a `tests.rs`), the program of a `harness = false` target (its root file, and the files in its directory, but for a program
+  rooted in `src`, whose modules lie among the library's: only its root file), an inline module that holds a test. `check FILE` runs a test
+  only where the file holds a test that has an id, so: that file is named to `check`; a file below `tests/` that holds none (a module the
+  test files declare with `mod common;`) is answered with every test (`check` with no arguments); a file in the directory of a
+  `harness = false` program (it may be that program's module, and `check` takes no module of a program) with the program's root file, or
+  with every test when several programs lie there, and a bench target with every test, since `check` takes no file in one. A helper in a file
+  of another name that only a `#[cfg(test)] mod` reaches is not named.
+
+What `impact` cannot name for Rust, once (the server's instructions, the `impact` tool text and the CLI print the same list, and
+`tests/test_rs_impact_tests.py` pins them against each other and against this section). A test that reaches the symbol through one of these is
+in no list, and cargo fails it when the symbol is broken:
+
+- doc tests: a doc test is a code block in a comment, no function in any file.
+- tests written by, or calls made inside, a `macro_rules!`: a test a macro writes is no function in any file, and a call written in the body of
+  a macro (`macro_rules! check { () => { w2() } }` and `#[test] fn t() { check!() }`, or an exported `m2b!()` that expands to `$crate::w2b()`)
+  is not read, because the graph holds no macro bodies. A call written in the arguments of an invocation is read, and named.
+- `include!`d files: no `mod` reaches the file, so no crate reads it (`graph.unread` lists it).
+- a function used as a value and called through the value (`let p = f;`, `[f as fn()]`, `.map(f)`, `const C: fn() -> i32 = f;`, a table): that
+  is neither an edge nor a call. A reached function nothing is known to call, in a test binary, has its file named (the third rule above); one a
+  listed test calls by name does not make a test that reaches it through a table named.
+- a `main` imported from another file (`use im::main;` in a `harness = false` target): the target's root holds no `main`, so no program is named.
+- implicit calls: an operator (`Add`), `Drop`, `Display` through `format!` or `to_string`, `?` through `From`, `.into()`, `.parse()`, `for` and
+  `.sum()` (`Iterator::next`), a derived `Default`, the initializer of a `LazyLock`, a `thread_local!` or another lazy static. There is no call
+  site, so no edge; a static in a file of a test binary has its file named when its function is reached and nothing calls it, one in a library does not.
+- a test that starts the crate's binary (`env!("CARGO_BIN_EXE_x")`): the binary's `main` is reached and no test calls it.
+- the search past one round: a test that reaches the symbol only through two or more calls ripple could not resolve (`a.go()` calling
+  `self.svc.process()`, a default method of a trait calling `self.base()`) is counted in one entry, not named (the second bullet above).
+- renamed imports: a call ripple could not resolve, written under a name that `use .. as ..` gave (`use super::w1 as zed;` and `zed()` in a test
+  under an attribute macro, which leaves every call of the test unresolved), is looked up by `zed`, not by `w1`: the graph keeps no `use`. A call
+  ripple resolved is not affected (`pub use w1b as w1bb;` and `w1bb()` is an edge). A test attribute imported under another name
+  (`use std::prelude::v1::test as unit;`, `#[unit]`) is no test to ripple.
+- everything here is within the depth asked (`depth`, 5 by default).
+
+Measured on 37 crates of the reviews (`f` broken by an environment variable, `cargo test --workspace`): cargo fails 196 tests and programs. 58 are
+listed under ids, 91 are named by an entry of their own, 18 through the entry that names their file, 1 through an entry that says to run every test,
+3 through the counted entry "N more tests", and 25 are in no list: 11 by implicit calls, 5 by a `macro_rules!`, 3 by a renamed import, 2 by an
+`include!`d file, 2 by an imported `main`, 1 by a function used as a value and 1 by a test that starts the crate's binary. Every command the entries
+print was run on intact code (26 of 26 pass, and each fails when `f` is broken), and every id still runs exactly one passing
+test (37 of the matrix, 17 of the `layout` crate).
+
+On the five corpora (index only, 50 symbols each, drawn at random from the functions and methods): the entries of `tests_not_listed` that
+come from a call ripple could not resolve, in a test or in a function a test reaches, number a median of 0 to 2 (rs-ripgrep 2), a 90th
+percentile of 3 to 114 and a maximum of 14 to 135 (rs-ripgrep 114 and 135, rs-serde 21 and 73, rs-bat 9 and 81, rs-fd 10 and 15,
+rs-mini-redis 3 and 14); 18 of the 250 symbols gave more than 40 (rs-ripgrep 13, rs-bat 3, rs-serde 2), which are printed as one line that
+says to run every test; no reached function came out of the second rule on any of them. A name some `let` or parameter binds is looked up now:
+it adds 9 entries to 2 of the 50 symbols of rs-bat and none on the other four corpora (the five corpora hold 32, 8, 0, 338 and 635 such
+calls). The counted entry "N more tests" appears in 25 of the 50 answers of rs-bat (median N 19, folded into the
+line of 40 in 3), 5 of rs-fd (107), 20 of rs-mini-redis (14), 37 of rs-ripgrep (502, folded in 13) and 13 of rs-serde (55). One `impact` query takes
+about 60 ms of CPU on rs-ripgrep (44 before the repeating search) and about 1 ms on 150 crates with 6000 tests.
+
 **`check` for Rust** runs `cargo test` (`ripple/rs_check.py`). Stable cargo has no JSON test output (libtest's `--format json`
 is refused on a stable compiler), so the verdict is read from the two things that are stable and structured: `--message-format
 json` (a `compiler-artifact` for each test binary built, `compiler-message` for each compiler error, `build-finished`) and
@@ -1225,9 +1455,8 @@ inside a workspace is named too). The arguments:
   submodules (a note names the submodules in other files). A path whose module path cannot be taken as certain (`#[path]`, a file the
   crate declares twice, `include!`, a macro that may declare a module, modules ripple could not read) is the whole target, and a note
   says why. A `harness = false` target has no list, so the whole target runs, with a note;
-- the id `impact` lists for a test function: a Rust repo has no collected tests, so `impact`'s `tests` is empty and a test
-  function is listed among the callers as `src/lib:tests::adds` (file path without `.rs`, `mod.rs` folded into its directory)
-  under its file. `check` takes that id and the `file.rs::tests::adds` form (`r#match` as written). A name the list does not have is
+- the id `impact` lists for a test (see **Rust tests in `impact`** above): `file.rs::module::name`, written as it is in the file (`r#match`
+  as written; a symbol id such as `src/lib:tests::adds` is still taken and turned into that form). A name the list does not have is
   "no test named X exists in TARGET (its test binary lists N tests)", a problem, and nothing is run for it; a function written with no
   attribute at all is refused before anything runs, since no attribute means no test.
 

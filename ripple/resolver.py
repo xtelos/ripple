@@ -84,6 +84,9 @@ class InstanceFacts:
     returns: str = ""
     swapped: str = ""
     proto: dict = field(default_factory=dict)
+    proto_at: dict = field(default_factory=dict)  # the same names, to the file:line of the first such write
+    proto_declared: set = field(default_factory=set)  # the names among them that the class also declares as an instance method
+    proto_accessor: set = field(default_factory=set)  # the names among them that it declares as a getter or setter instead
 
 
 # Node's own `process` as the TypeScript and JavaScript front end names an import of it (`PACKAGE + specifier`, see ts_indexer.PACKAGE and
@@ -208,6 +211,7 @@ class Resolver:
         # class has its bases, so until the hierarchy exists a member that is missing
         # is unknown, and nothing computed meanwhile is kept.
         self._tag_mode = False  # reading the tag of a JSX element, where `const X = memo(f)` means f (see jsx.py)
+        self._type_position = False  # resolving a name written where a type is: an export that is a type only is read (see exported_member)
         self._building = True
         self.subclasses = self._direct_subclasses()
         self._building = False
@@ -1318,6 +1322,10 @@ class Resolver:
         scope = self.scopes[module]
         binding = getattr(scope, "exports", {}).get(name)
         if binding is not None:
+            if not self._type_position and name in getattr(scope, "type_exports", ()):
+                # `export type { T }`, `export { type T }` or `import type { T }; export { T }`: a type, which an annotation reads (so the export
+                # is kept) and which stops an `export *` from supplying the name; a call, `new` or `extends` of it reads no value
+                return unknown(f"'{name}' is exported by {module} as a type only, which holds no value at run time")
             return self.binding_target(scope, binding, depth, name)
         if name != "default":
             unread = getattr(scope, "unread_stars", None)
@@ -1428,11 +1436,40 @@ class Resolver:
                 # Never exact: a subclass of the holder, or code outside it, may assign another class.
                 return self.value_of_type(cls)
             if self.assigns(target.value, attr):
-                return unknown(f"'{attr}' is not a method or typed attribute of {target.value}")
+                return unknown(self.prototype_write_reason(target.value, attr) or f"'{attr}' is not a method or typed attribute of {target.value}")
             return self.missing_member(target.value, attr)
         if target.kind == "bound":
             return unknown("attribute of a method")
         return target  # unknown stays unknown, keeping the first reason
+
+    def prototype_write_reason(self, cls: str, attr: str) -> str | None:
+        """What is true of `attr` when the class that binds it (the first in cls's hierarchy that does) writes it on its own prototype in its
+        body (`C.prototype.m = f`, see InstanceFacts.proto): the class declares an instance method of that name or it does not, or declares an
+        accessor, and the write is what an instance finds, or may find. None when that class has no such write."""
+        for klass in self.mro(cls):
+            scope = self.scopes[klass]
+            if attr not in scope.names and attr not in scope.attr_types:
+                continue
+            facts = getattr(scope, "instance_facts", None)
+            if facts is None or attr not in facts.proto:
+                return None
+            where, at = facts.proto[attr], facts.proto_at.get(attr)
+            written = f"{where} at {at}" if where and at else where or (f"at {at}" if at else "in its body")
+            if attr in facts.proto_declared:
+                return (
+                    f"'{attr}' is declared as a method of {klass}, and the class body also writes it on the class's own prototype ({written}), which "
+                    f"replaces the declared method when it runs, so the declared body is not known to be what runs"
+                )
+            if attr in facts.proto_accessor:
+                return (
+                    f"'{attr}' is declared as a getter or setter of {klass}, and the class body also writes it on the class's own prototype ({written}), "
+                    f"which does not replace an accessor (a write to a getter alone throws, one to a setter calls it), so what a call of it reaches is not known"
+                )
+            return (
+                f"'{attr}' is not declared by {klass} as an instance method (it is static or abstract, or not declared): its body writes it on the "
+                f"class's own prototype ({written}), which ripple does not follow"
+            )
+        return None
 
     def assigns(self, cls: str, attr: str) -> bool:
         """Whether a class in cls's hierarchy binds attr (in its body, or as self.attr)."""
@@ -1710,7 +1747,11 @@ class Resolver:
             return "the receiver is copied from a variable whose class is not known"
         if ref.kind == "item":
             return ASSIGNED_UNTYPED
-        named = self.resolve_chain(self.scopes[ref.scope], ref.expr.split("."))
+        before, self._type_position = self._type_position, ref.kind == "annotation"  # as `type_of` reads it: an annotation is a type position
+        try:
+            named = self.resolve_chain(self.scopes[ref.scope], ref.expr.split("."))
+        finally:
+            self._type_position = before
         if ref.kind == "annotation":
             if named.kind == "external":
                 return "the receiver is annotated with a name from outside the repo that ripple cannot prove is a class"
@@ -1749,7 +1790,11 @@ class Resolver:
             return None
         # "annotation" or "call": the expression must name a class, or (for a
         # call) a repo function whose return annotation names one.
-        named = self.resolve_chain(scope, ref.expr.split("."))
+        before, self._type_position = self._type_position, ref.kind == "annotation"
+        try:
+            named = self.resolve_chain(scope, ref.expr.split("."))
+        finally:
+            self._type_position = before
         if named.kind == "external":
             if named.value in self.profile.builtin_types:
                 return named.value

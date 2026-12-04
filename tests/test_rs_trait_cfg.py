@@ -445,7 +445,7 @@ def test_a_header_with_a_missing_node_is_unread_too(make_repo):
 # ---- 3. a trait that is in scope here only through an import under a `#[cfg]`
 #
 # `lookup` of a name that only a conditional import gives is that import (right for "what does the name mean", wrong for "is the trait in scope"),
-# so trait_visible said yes. Compiled and run by hand (scratch crates, not committed; `extblanket` is a foreign crate with `impl<T> Ext for T`, `fn g`):
+# so the in-scope check said yes (it is now Index.trait_route). Compiled and run by hand (scratch crates, not committed; `extblanket` is a foreign crate with `impl<T> Ext for T`, `fn g`):
 #   v1: `#[cfg(feature = "a")] use m::Tr;` with `#[cfg(not(feature = "a"))] use extblanket::Ext;` and `S::g()`: `ext-blanket` with `a` off, `tr-default` on.
 #   v2: the same with `impl Tr for S { fn g }` written in m: `ext-blanket` off, `tr-impl` on.
 #   c1: an unconditional `use m::Tr;`: `tr-default`. c2: the cfg'd import and the call under `#[cfg(feature = "a")]` too: `tr-default` with `a`
@@ -513,16 +513,16 @@ def test_a_trait_declared_in_the_calls_own_scope_keeps_its_edge(make_repo):
     assert result_of(make_repo, source) == ("edge", "src/lib:Tr::g")
 
 
-def test_a_trait_in_scope_unconditionally_and_by_a_conditional_import_is_still_unresolved(make_repo):
-    """c3 compiled: in scope both ways, `tr-default` with and without `a`. ripple's lookup refuses a name found under a cfg beside another way
-    (CFG_UNKNOWN, as on the base): an edge lost, not drawn. Pinned as the cost it is."""
+def test_a_trait_in_scope_unconditionally_and_by_a_conditional_import_keeps_its_edge(make_repo):
+    """c3 compiled: in scope both ways, `tr-default` with and without `a`. The conditional import gives the name what the unconditional one around it
+    gives, so the cfg decides nothing (Index.cres). Before the proof the lookup refused it, a cost pinned here as unresolved."""
     source = IN_M + 'use m::Tr;\npub fn go() -> &\'static str {\n    #[cfg(feature = "a")]\n    use crate::m::Tr;\n    S::g()\n}\n'
-    refused(make_repo, source, rs.TRAIT_NOT_VISIBLE)
+    assert result_of(make_repo, source) == ("edge", "src/lib:m::Tr::g")
 
 
 # ---- 3b. the same through a re-export or a glob, and the value namespace
 #
-# Every hop from the call's scope to the trait's declaration counts (Index.reach_trait). Compiled and run by hand (scratch crates, not committed;
+# Every hop from the call's scope to the trait's declaration counts (Index.trait_route, cres). Compiled and run by hand (scratch crates, not committed;
 # `cargo run` prints the answer with no feature, then with `--features a`; `extblanket` as above):
 #   w1: the feature-gated prelude, `pub mod prelude { #[cfg(feature = "a")] pub use crate::m::Tr; }` with an unconditional `use prelude::*;` and
 #       `#[cfg(not(feature = "a"))] use extblanket::Ext;`: `ext-blanket`, `tr-default`.
@@ -586,27 +586,34 @@ K7 = IN_M +'pub mod r { #[cfg(feature = "a")] pub use crate::m::Tr; }\nuse r::Tr
 
 @pytest.mark.parametrize(
     "source",
-    [K1, K2, K3, K4, K6, K7, K8],
+    [K1, K2, K3, K4, K6, K7],
     ids=[
         "k1 unconditional prelude", "k2 two unconditional hops", "k3 two globs, one way unconditional", "k4 explicit use beside a gated glob",
-        "k6 gated glob, call under the cfg", "k7 gated use, call under the cfg", "k8 a glob cycle beside the glob that gives the trait",
+        "k6 gated glob, call under the cfg", "k7 gated use, call under the cfg",
     ],
 )
 def test_a_trait_reached_through_hops_the_call_is_sure_of_keeps_its_edge(make_repo, source):
     assert result_of(make_repo, source) == ("edge", "src/lib:m::Tr::g")
 
 
-def test_a_gated_prelude_behind_a_gated_glob_is_unresolved_by_the_lookup(make_repo):
-    """k5: the glob is under `#[cfg(feature = "a")]` too. The lookup refuses a name that a conditional glob gives (as on the base), a cost: the
-    call is under the same cfg, and the edge is right where it exists."""
+def test_a_gated_prelude_behind_a_gated_glob_keeps_the_edge_for_a_call_under_the_same_cfg(make_repo):
+    """k5: the glob is under `#[cfg(feature = "a")]` too, and so is the call: cargo `tr-default` with `a` (no program without it). The lookup refused it
+    as a cost (TRAIT_NOT_VISIBLE); the proof (Index.cres) reads the glob's cfg as one the call is under, so the edge is drawn."""
     source = IN_M + 'pub mod prelude { #[cfg(feature = "a")] pub use crate::m::Tr; }\n#[cfg(feature = "a")]\nuse prelude::*;\n#[cfg(feature = "a")]\npub fn go() -> &\'static str { S::g() }\n'
+    assert result_of(make_repo, source) == ("edge", "src/lib:m::Tr::g")
+
+
+def test_a_glob_cycle_beside_the_glob_that_gives_the_trait_is_unresolved(make_repo):
+    """k8: `pub mod p { pub use super::*; }` beside `use p::*;` is a cycle of globs; cargo `tr-default`. The proof does not follow a cycle (what is in
+    one is unsure from every start), so the edge the search drew is given up: a cost, not a wrong edge."""
+    source = IN_M + "pub mod p { pub use super::*; }\npub mod q { pub use crate::m::Tr; }\nuse p::*;\nuse q::*;\npub fn go() -> &'static str { S::g() }\n"
     refused(make_repo, source, rs.TRAIT_NOT_VISIBLE)
 
 
 # ---- 3c. the module a path goes through
 #
 # A hop through a module is certain only if that module is the one it names wherever the call is: declared once, and under no `#[cfg]` the call is
-# not under (Index.module_hop). Twin `#[cfg]` modules make `use r::*;` valid in both builds. Compiled and run by hand (scratch crates, not committed;
+# not under (Index.cres, cpath). Twin `#[cfg]` modules make `use r::*;` valid in both builds. Compiled and run by hand (scratch crates, not committed;
 # `cargo run` with no feature, then with `--features a`; `EXT` is `pub use extblanket::Ext as Tr;`):
 #   t2: `#[cfg(a)] pub mod r { pub use crate::m::Tr; }` and `#[cfg(not(a))] pub mod r { EXT }` with `use r::*;`: `ext-blanket`, `tr-default`.
 #   t1: the same with `use r::Tr;`. t3: twin `q` nested in `p`, `use p::q::Tr;`. Both `ext-blanket`, `tr-default`.

@@ -90,7 +90,8 @@ probe("dual-js-mjs-cjs", {"dual.js": "", "dual.mjs": "", "dual.cjs": ""}, across
       unresolved={f"{i}|./dual": "Vite and Rollup read .mjs first" for i in ALL})
 probe("mjs-beside-dir-index", {"x.mjs": "", "x/index.js": ""}, across(ALL, ["./x", "./x/", "./x.mjs", "./x/index"]),
       "x.mjs and x/index.js: Vite takes x.mjs, the compiler and Node's require take the directory.",
-      unresolved={f"{i}|./x": "Vite takes x.mjs, the compiler x/index.js" for i in ALL})
+      unresolved={f"{i}|./x": "Vite takes x.mjs, the compiler x/index.js" for i in ALL}
+      | {f"{i}|./x/": "Vite takes x.mjs for `./x/` as well (dev and build), the compiler x/index.js" for i in ALL})
 # ---- directories ---------------------------------------------------------------------------------------------
 probe("dir-index-ts", {"lib/index.ts": "", "lib/sub.ts": ""}, across(ALL, ["./lib", "./lib/", "./lib/index", "./lib/index.js", "./lib/index.ts"]))
 probe("dir-index-js", {"lib/index.js": ""}, across(ALL, ["./lib", "./lib/", "./lib/index", "./lib/index.js"]))
@@ -104,7 +105,8 @@ probe("dir-index-mjs", {"lib/index.mjs": "", "cjs/index.cjs": ""}, across(ALL, [
 probe("dir-and-file", {"x.js": "", "x/index.js": "", "y.ts": "", "y/index.ts": "", "z.js": "", "z/index.ts": ""},
       across(ALL, ["./x", "./y", "./z", "./x/", "./y/", "./z/"]),
       "A file beats a directory of the same name, in each language; across languages the compiler and the bundlers order them differently.",
-      unresolved=twins(JSI, "./z", "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file"))
+      unresolved=twins(JSI, "./z", "z.js and z/index.ts: the compiler reads the TypeScript directory first, Node and Vite the file")
+      | {f"{i}|{s}": f"Vite takes the file for `{s}` with a trailing slash too, the compiler the directory's index" for i in ALL for s in ["./x/", "./y/", "./z/"]})
 probe("dotdot-root-index-ts", {"index.ts": "", "test/b.ts": "", "test/c.js": "", "sub/deep/d.ts": "", "sub/deep/e.js": ""},
       [(i, s) for i in ["test/b.ts", "test/c.js"] for s in ["..", "../", "../index", "../index.js"]]
       + [(i, s) for i in ["sub/deep/d.ts", "sub/deep/e.js"] for s in ["../..", "../../", "../../index"]])
