@@ -1,0 +1,1 @@
+package com.acme; import org.junit.*; import org.junit.runner.*; import org.junit.runners.*; @RunWith(Suite.class) @Suite.SuiteClasses({ACartTest.class}) public class AllTests { static boolean up; @BeforeClass public static void s() { up = true; } }

@@ -1,0 +1,30 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.9.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :compileJava NO-SOURCE
+> Task :compileGroovy NO-SOURCE
+> Task :processResources NO-SOURCE
+> Task :classes UP-TO-DATE
+> Task :compileTestJava NO-SOURCE
+> Task :compileTestGroovy
+startup failed:
+@REPO@/src/test/groovy/com/acme/BrokenSpec.groovy: 9: Unexpected input: '}' @ line 9, column 1.
+   }
+   ^
+
+1 error
+
+
+> Task :compileTestGroovy FAILED
+> Task :processTestResources NO-SOURCE
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileTestGroovy' (registered by plugin class 'org.gradle.api.plugins.GroovyBasePlugin').
+> Compilation failed; see the compiler error output for details.
+
+* Try:
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+
+BUILD FAILED in 2m 21s
+1 actionable task: 1 executed

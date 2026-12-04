@@ -1,0 +1,14 @@
+{
+ "request": [
+  "src/test/groovy/com/acme/GreenSpec.groovy"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  }
+ ],
+ "fw": "spock",
+ "case": "green",
+ "gradle": "9"
+}

@@ -1,0 +1,6 @@
+{"event":"init","gradle":"8.10.2"}
+{"event":"graph","gradle":"8.10.2","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"failFast":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":[],"classesDirs":["@REPO@/build/classes/java/test"],"tagsIncluded":[],"tagsExcluded":[],"retries":null,"framework":"JUnitPlatformOptions","groupsIncluded":null,"groupsExcluded":null,"suites":null}]}],"includedBuilds":[{"name":"lib","dir":"@REPO@/lib"}]}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}

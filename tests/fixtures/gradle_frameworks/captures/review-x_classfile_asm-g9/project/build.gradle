@@ -1,0 +1,11 @@
+buildscript { repositories { maven { url = uri('/opt/ripple-m2') } }
+ dependencies { classpath 'org.ow2.asm:asm:9.6' } }
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies { testImplementation platform('org.junit:junit-bom:5.11.4')
+ testImplementation 'org.junit.jupiter:junit-jupiter'
+ testRuntimeOnly 'org.junit.platform:junit-platform-launcher' }
+
+// what a bytecode plugin (instrumentation, shading, proguard) with an older ASM does on a newer dependency
+compileTestJava.doLast { def b = new File(destinationDirectory.get().asFile, 'com/acme/GTest.class').bytes; b[7] = (byte) 69; new org.objectweb.asm.ClassReader(b) }
+test { useJUnitPlatform() }

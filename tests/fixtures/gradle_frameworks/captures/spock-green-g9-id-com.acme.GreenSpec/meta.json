@@ -1,0 +1,9 @@
+{
+ "request": [
+  "com.acme.GreenSpec"
+ ],
+ "calls": [],
+ "fw": "spock",
+ "case": "green",
+ "gradle": "9"
+}

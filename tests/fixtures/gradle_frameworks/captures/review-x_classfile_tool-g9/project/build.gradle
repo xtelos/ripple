@@ -1,0 +1,7 @@
+plugins { id 'java' }
+repositories { mavenCentral() }
+dependencies { testImplementation platform('org.junit:junit-bom:5.11.4')
+ testImplementation 'org.junit.jupiter:junit-jupiter'
+ testRuntimeOnly 'org.junit.platform:junit-platform-launcher' }
+tasks.named('compileTestJava') { doFirst { throw new IllegalArgumentException('Unsupported class file major version 65') } }
+test { useJUnitPlatform() }

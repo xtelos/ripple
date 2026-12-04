@@ -1,0 +1,21 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 1
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "0 passed, 0 failed, 0 skipped in 0 test classes",
+    "problems": [
+      ":test did not run (Gradle stopped before it, or the build excludes it)",
+      "gradle said: Execution failed for task ':lib:compileJava' (registered by plugin class 'org.gradle.api.plugins.JavaBasePlugin').; Compilation failed; see the compiler output below."
+    ],
+    "failures": [],
+    "notes": [
+      "the build includes lib (includeBuild): their tests are not run by this build, and this verdict says nothing about them"
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "request": [],
+  "calls": [
+    {
+      "kind": "run",
+      "exit": 1
+    }
+  ],
+  "recorded_verdict": {
+    "passed": false,
+    "summary": "1 passed, 1 failed, 0 skipped in 1 test class",
+    "problems": [],
+    "failures": [
+      "FAILED src/test/java/com/acme/ACartTest.java::ACartTest.adds (a later run of the same test, in another test JVM, passed): no server"
+    ]
+  }
+}

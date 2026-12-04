@@ -1,0 +1,33 @@
+To honour the JVM settings for this build a single-use Daemon process will be forked. For more on this, please refer to https://docs.gradle.org/9.9.1/userguide/gradle_daemon.html#sec:disabling_the_daemon in the Gradle documentation.
+Daemon will be stopped at the end of the build 
+> Task :compileJava NO-SOURCE
+> Task :processResources NO-SOURCE
+> Task :classes UP-TO-DATE
+
+> Task :compileTestJava
+@REPO@/src/test/java/com/acme/BrokenTest.java:8: error: incompatible types: String cannot be converted to int
+  @Test public void a() { int x = "s"; }
+                                  ^
+1 error
+
+> Task :compileTestJava FAILED
+> Task :processTestResources NO-SOURCE
+
+[Incubating] Problems report is available at: file://@REPO@/build/reports/problems/problems-report.html
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileTestJava' (registered by plugin class 'org.gradle.api.plugins.JavaBasePlugin').
+> Compilation failed; see the compiler output below.
+  @REPO@/src/test/java/com/acme/BrokenTest.java:8: error: incompatible types: String cannot be converted to int
+    @Test public void a() { int x = "s"; }
+                                    ^
+  1 error
+
+* Try:
+> Check your code and dependencies to fix the compilation error(s)
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+
+BUILD FAILED in 1m 43s
+1 actionable task: 1 executed

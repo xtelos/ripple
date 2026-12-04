@@ -1,0 +1,24 @@
+{"event":"init","gradle":"9.9.1"}
+{"event":"graph","gradle":"9.9.1","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main","@REPO@/build/classes/kotlin/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test","@REPO@/build/classes/kotlin/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":[],"classesDirs":["@REPO@/build/classes/java/test","@REPO@/build/classes/kotlin/test"],"tagsIncluded":[],"tagsExcluded":[],"retries":null,"framework":"JUnitPlatformOptions_Decorated","groupsIncluded":null,"groupsExcluded":null,"suites":null}]}],"includedBuilds":[]}
+{"event":"task","path":":checkKotlinGradlePluginConfigurationErrors","test":false,"executed":true,"skipMessage":"SKIPPED","failure":null}
+{"event":"task","path":":compileKotlin","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":jar","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileTestKotlin","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":compileTestJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":testClasses","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"test","task":":test","cls":"com.acme.GreenTest","name":"a()","result":"SUCCESS","ms":331,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"test","task":":test","cls":"com.acme.GreenTest","name":"b()","result":"SUCCESS","ms":66,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"test","task":":test","cls":"com.acme.GreenTest","name":"c()","result":"SUCCESS","ms":16,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"suite","task":":test","name":"com.acme.GreenTest","cls":"com.acme.GreenTest","level":2,"result":"SUCCESS","tests":3,"ok":3,"failed":0,"skipped":0,"ms":846,"assumed":false,"error":null}
+{"event":"test","task":":test","cls":"com.acme.ParamTest","name":"positive(int)[1]","result":"SUCCESS","ms":217,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"test","task":":test","cls":"com.acme.ParamTest","name":"positive(int)[2]","result":"FAILURE","ms":72,"assumed":false,"executor":"Gradle Test Executor 1","error":"Expected value to be true."}
+{"event":"test","task":":test","cls":"com.acme.ParamTest","name":"positive(int)[3]","result":"SUCCESS","ms":1,"assumed":false,"executor":"Gradle Test Executor 1","error":null}
+{"event":"suite","task":":test","name":"positive(int)","cls":"com.acme.ParamTest","level":3,"result":"FAILURE","tests":3,"ok":2,"failed":1,"skipped":0,"ms":1053,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"com.acme.ParamTest","cls":"com.acme.ParamTest","level":2,"result":"FAILURE","tests":3,"ok":2,"failed":1,"skipped":0,"ms":1106,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 1","cls":null,"level":1,"result":"FAILURE","tests":6,"ok":5,"failed":1,"skipped":0,"ms":6764,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Run :test","cls":null,"level":0,"result":"FAILURE","tests":6,"ok":5,"failed":1,"skipped":0,"ms":12923,"assumed":false,"error":null}
+{"event":"task","path":":test","test":true,"executed":true,"skipMessage":null,"failure":"Execution failed for task ':test'. <- There were failing tests. See the report at: file://@REPO@/build/reports/tests/test/index.html"}

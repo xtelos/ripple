@@ -1,0 +1,1 @@
+package com.acme; import org.junit.jupiter.api.*; class GTest { @Test void a() { } }

@@ -1,0 +1,1 @@
+package com.acme; import org.junit.*; public class ACartTest { @Test public void adds() { Assert.assertTrue("no server", AllTests.up); } }

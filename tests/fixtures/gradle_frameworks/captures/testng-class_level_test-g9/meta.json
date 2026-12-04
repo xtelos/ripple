@@ -1,0 +1,12 @@
+{
+ "request": [],
+ "calls": [
+  {
+   "kind": "run",
+   "exit": 0
+  }
+ ],
+ "fw": "testng",
+ "case": "class_level_test",
+ "gradle": "9"
+}

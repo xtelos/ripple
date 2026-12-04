@@ -1,0 +1,7 @@
+plugins { id 'java'
+ id 'org.gradle.test-retry' version '1.6.6' }
+repositories { mavenCentral() }
+dependencies { testImplementation 'org.testng:testng:7.12.0' }
+test { useTestNG() {  }
+ 
+ retry { maxRetries = 2 } }

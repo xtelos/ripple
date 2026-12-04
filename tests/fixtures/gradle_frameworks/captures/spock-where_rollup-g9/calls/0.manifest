@@ -1,0 +1,15 @@
+{"event":"init","gradle":"9.9.1"}
+{"event":"graph","gradle":"9.9.1","projects":[{"path":":","dir":"@REPO@","sourceSets":[{"name":"main","java":["@REPO@/src/main/java"],"classes":["@REPO@/build/classes/java/main","@REPO@/build/classes/groovy/main"]},{"name":"test","java":["@REPO@/src/test/java"],"classes":["@REPO@/build/classes/java/test","@REPO@/build/classes/groovy/test"]}],"tests":[{"name":"test","path":":test","enabled":true,"ignoreFailures":false,"scheduled":true,"include":[],"exclude":[],"filterIncludes":[],"filterExcludes":[],"commandLine":[],"classesDirs":["@REPO@/build/classes/java/test","@REPO@/build/classes/groovy/test"],"tagsIncluded":[],"tagsExcluded":[],"retries":null,"framework":"JUnitPlatformOptions_Decorated","groupsIncluded":null,"groupsExcluded":null,"suites":null}]}],"includedBuilds":[]}
+{"event":"task","path":":compileJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileGroovy","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":processResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":classes","test":false,"executed":true,"skipMessage":"UP-TO-DATE","failure":null}
+{"event":"task","path":":compileTestJava","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":compileTestGroovy","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"task","path":":processTestResources","test":false,"executed":true,"skipMessage":"NO-SOURCE","failure":null}
+{"event":"task","path":":testClasses","test":false,"executed":true,"skipMessage":null,"failure":null}
+{"event":"test","task":":test","cls":"com.acme.WhereSpec","name":"sum","result":"FAILURE","ms":5734,"assumed":false,"executor":"Gradle Test Executor 2","error":"Condition not satisfied:\n\na + b == c\n| | | |  |\n2 5 3 |  6\n      false\n"}
+{"event":"suite","task":":test","name":"com.acme.WhereSpec","cls":"com.acme.WhereSpec","level":2,"result":"FAILURE","tests":1,"ok":0,"failed":1,"skipped":0,"ms":5820,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Executor 2","cls":null,"level":1,"result":"FAILURE","tests":1,"ok":0,"failed":1,"skipped":0,"ms":14607,"assumed":false,"error":null}
+{"event":"suite","task":":test","name":"Gradle Test Run :test","cls":null,"level":0,"result":"FAILURE","tests":1,"ok":0,"failed":1,"skipped":0,"ms":23376,"assumed":false,"error":null}
+{"event":"task","path":":test","test":true,"executed":true,"skipMessage":null,"failure":"Execution failed for task ':test'. <- There were failing tests. See the report at: file://@REPO@/build/reports/tests/test/index.html"}

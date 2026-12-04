@@ -1,0 +1,13 @@
+plugins { id 'java'
+  id 'org.gradle.test-retry' version '1.6.6' }
+repositories { mavenCentral() }
+dependencies {
+  testImplementation platform('org.junit:junit-bom:5.11.4')
+  testImplementation 'org.junit.jupiter:junit-jupiter'
+  testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+test {
+  useJUnitPlatform()
+  doFirst { delete fileTree(dir: layout.buildDirectory.dir('flaky').get().asFile) }
+  retry { maxRetries = 2 }
+}

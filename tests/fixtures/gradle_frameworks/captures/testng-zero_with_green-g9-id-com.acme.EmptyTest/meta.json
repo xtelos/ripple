@@ -1,0 +1,14 @@
+{
+ "request": [
+  "com.acme.EmptyTest"
+ ],
+ "calls": [
+  {
+   "kind": "model",
+   "exit": 0
+  }
+ ],
+ "fw": "testng",
+ "case": "zero_with_green",
+ "gradle": "9"
+}
