@@ -1661,21 +1661,26 @@ test that does not compile, skipped and ignored tests, data-driven tests (TestNG
   class that does not exist, a `dependsOnMethods` on a method the `--tests` filter left out) no longer says it "found no test". A task that
   fails with "There were failing tests" and no failing test in the record (a Spock `where:` block with no rows, a missing class in a suite)
   says the failure is outside any test.
-- **Messages.** Compile errors of Kotlin (`e: file.kt:10:30 ...`) and Groovy (`File.groovy: 9: ...`) are read like javac's; a Spock failure
+- **Messages.** Compile errors of Kotlin (`e: file.kt:10:30 ...`) and Groovy (`File.groovy: 9: ...`) are read like javac's, and every compiler's
+  lines are read only where a compile task failed in the record or the build never reached its task graph (a test that prints a line of that
+  shape is not a compile error); a Spock failure
   is one line; a TestNG overload asked for as `sum(int,int,int)` is not refused because its names carry values (`sum[0](1, 2, 3)`); an id or path
   of a Kotlin or Groovy test is refused with "ripple reads ids and paths in Java sources only" (the whole-build check runs those tests);
-  a Kotlin or Groovy test directory that no plugin of the build compiles is a note.
+  a Kotlin or Groovy test directory that holds a file of that language and that no plugin of the build compiles is a note (Java files in
+  `src/test/kotlin` that the build reads as Java sources are compiled and run, and get none).
 - **A JDK newer than Gradle runs on.** Gradle 8.10.2 on JDK 25 dies in the build script with "Unsupported class file major version 69" and
   names no JDK. `check` now puts one sentence first: "The JDK is too new for this Gradle: Gradle 8.10.2 is running on Java 25 (`Launcher
   JVM: 25.0.5`) ... Gradle 8.10.2 runs on Java 8 to 23 ...; Java 25 needs Gradle 9.1.0 or newer". The Java versions come from
   `JAVA_RUNS_GRADLE`, the Java Compatibility table of the Gradle manual (read 2026-12-02), and "too new" is said only for a Java version
-  that table lists from a newer Gradle; a version it does not list is stated as what Gradle printed. No other failure gets the sentence.
+  that table lists from a newer Gradle; a version it does not list is stated as what Gradle printed, and where the table says this Gradle
+  runs on that Java (a class file of Java 25 that an old bytecode library of a plugin cannot read, on Gradle 9.9.1) nothing is said, because
+  Gradle did not stop on it. No other failure gets the sentence.
 
-`tests/test_check_gradle_frameworks.py` holds the tests: 144 captures of the real runs under `tests/fixtures/gradle_frameworks`
-(`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 51 live tests that
+`tests/test_check_gradle_frameworks.py` holds the tests: 148 captures of the real runs under `tests/fixtures/gradle_frameworks`
+(`capture.py` records one), replayed with no Gradle; the retry, TestNG and JDK rules on records built by hand; and 52 live tests that
 run the captured projects on real Gradle and skip, with the missing coordinates, where the jars are not in the Gradle user home
 (`RIPPLE_TEST_GRADLE_HOME` and `RIPPLE_TEST_GRADLE8_HOME` filled by running those projects once online). CI's Gradle install does not
-hold these jars, so those 51 skip there until `ci/warm-gradle.sh` builds the four project kinds online once.
+hold these jars, so those 52 skip there until `ci/warm-gradle.sh` builds the four project kinds online once.
 
 The two Gradles need different JDKs. Gradle 9.9.1 needs Java 17 or later and runs on the JDK in `JAVA_HOME` (measured here on JDK
 21 and on JDK 25). Gradle 8.10.2 runs on Java 8 to 23 and dies on a newer one in the build script (`Unsupported class file major

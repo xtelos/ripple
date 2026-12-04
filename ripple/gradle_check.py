@@ -99,14 +99,18 @@ tests/fixtures/gradle_frameworks hold what Gradle did): TestNG 7.12.0, Spock 2.4
   arguments in the parentheses, so a TestNG test's overload is never read from its name. `useTestNG { includeGroups ... }` is a narrowing
   like includeTags (a note, and it explains zero tests as tags do), and `suites '...xml'` is a note that only what the suite names runs.
 - Spock and Kotlin need nothing of their own. Their compile errors are read from the compiler's lines (`e: file.kt:10:30`, `File.groovy: 9:`),
-  and a Kotlin or Groovy test directory whose classes the `test` task never reads (no Kotlin or Groovy plugin) is a note, like the other
-  test files Gradle never runs. Ids are resolved in Java sources only: an id or path of a Kotlin or Groovy test is refused, saying so.
+  only where a compile task failed in the record or the build never got to its task graph (a test that prints such a line is not a compile
+  error), and a Kotlin or Groovy test directory that holds a file of that language and whose classes the `test` task never reads (no
+  Kotlin or Groovy plugin) is a note, like the other test files Gradle never runs. Ids are resolved in Java sources only: an id or path
+  of a Kotlin or Groovy test is refused, saying so.
 
 A JDK NEWER THAN THE GRADLE RUNS ON ends the build in the build script ("Unsupported class file major version 69": Gradle 8.10.2 on JDK 25,
 which is how the first CI run of the live Gradle tests died). `jdk_too_new` turns that into a sentence that names the JDK Gradle printed
 (`Launcher JVM`) and the Java versions the Gradle runs on, from `JAVA_RUNS_GRADLE` (the Java Compatibility table of docs.gradle.org). The
 sentence says "too new" only when the table lists that Java version from a newer Gradle, and names the JDK only when the launcher and the
-build JVM are the same one; a Java version the table does not list is stated as what Gradle printed, with no claim. No other failure gets it.
+build JVM are the same one; a Java version the table does not list is stated as what Gradle printed, with no claim. When the table says
+this Gradle runs on that Java, the class file was read by another tool (an old bytecode library of a plugin, a compiler), and nothing is
+said. No other failure gets it.
 """
 
 from __future__ import annotations
@@ -876,6 +880,10 @@ def jdk_too_new(error_text: str, version_text: str, gradle: str | None) -> str |
     newer = f"; Java {java} needs Gradle {first[0][0]}.{first[0][1]}{'.0' if first[0][0] >= 9 else ''} or newer" if first is not None and first[1] is None else ""
     table = f"{name} runs on {_java_range(runs)} (docs.gradle.org/current/userguide/compatibility.html){newer}" if runs else ""
     too_new = gv is not None and first is not None and (int(gv.group(1)), int(gv.group(2))) < first[0]  # the table lists this Java, from a newer Gradle
+    if java in runs:
+        # the table says this Gradle runs on that Java, so it was not Gradle that could not read the class file: another tool did (an old bytecode
+        # library of a plugin, a compiler), and the task's own problem line says which
+        return None
     if same and jdk == java and too_new and runs:
         return (
             f"The JDK is too new for this Gradle: {name} is running on Java {java} (`Launcher JVM: {launcher.group(1)}`) and cannot read its class files "
@@ -885,7 +893,7 @@ def jdk_too_new(error_text: str, version_text: str, gradle: str | None) -> str |
         return f"{name} is running on Java {java} (`Launcher JVM: {launcher.group(1)}`) and stopped on its class files (\"Unsupported class file major version {major}\")" + (f". {table}." if table else ".")
     where = f" The JDK it was started with is Java {jdk}." if same and jdk is not None else ""
     return (
-        f"{name} stopped on a class file built for Java {java} (\"Unsupported class file major version {major}\") that it cannot read." + where
+        f"{name} stopped on a class file built for Java {java} (\"Unsupported class file major version {major}\"){' that it cannot read' if too_new else ''}." + where
         + (f" {table}." if table else "")
     )
 
@@ -1244,6 +1252,16 @@ def _holds_sources(directory: Path) -> bool:
     return False
 
 
+def _holds_suffix(directory: Path, suffix: str) -> bool:
+    for seen, (_root, dirs, files) in enumerate(os.walk(directory)):
+        if any(f.endswith(suffix) for f in files):
+            return True
+        dirs[:] = [d for d in dirs if d not in SKIPPED_TREES]
+        if seen >= 500:
+            break
+    return False
+
+
 def _test_directories(repo: Path) -> tuple[list[str], bool]:
     """Every `src/test/{java,kotlin,groovy}` below the repo that holds source files, repo-relative, and whether the scan was cut short."""
     found: list[str] = []
@@ -1303,9 +1321,13 @@ def unrun_notes(repo: Path, manifest: Manifest) -> list[str]:
                 notes.append(
                     f"{_named(project.path)} reads its test classes from {_listed(roots)}, not from {directory}, which holds test files: they did not run"
                 )
-        elif not any(f"/classes/{language}/" in d.replace("\\", "/") + "/" for d in task.classes_dirs):
+        elif (
+            not any(f"/classes/{language}/" in d.replace("\\", "/") + "/" for d in task.classes_dirs)
+            and _holds_suffix(repo / directory, ".kt" if language == "kotlin" else ".groovy")
+        ):
             # src/test/kotlin or src/test/groovy beside a build that applies neither the Kotlin nor the Groovy plugin: nothing compiles the files,
-            # and the classes the `test` task reads (Gradle's own answer) hold no `classes/kotlin` or `classes/groovy` directory
+            # and the classes the `test` task reads (Gradle's own answer) hold no `classes/kotlin` or `classes/groovy` directory. Not when the directory
+            # holds no file of that language (Java files in `src/test/kotlin` that the build reads as Java sources are compiled, and run)
             notes.append(
                 f"{_named(project.path)} has {language.capitalize()} test files ({directory}) but its `test` task reads no {language.capitalize()} classes: "
                 "the build never compiles them, so they did not run"
@@ -1388,7 +1410,11 @@ def judge(
             "or ripple's init script was not applied), so nothing proves a test ran"
             + (": " + "; ".join(console.went_wrong[:2]) if console.went_wrong else "")
         )
-    for error in console.compile_errors[:3]:
+    # a compiler's lines are read only where a compile task failed in the record, or the build never got as far as a task graph: a test that prints
+    # a line shaped like one (a linter's `Broken.groovy: 9: ...` under showStandardStreams) is not a compile error
+    compile_failed = any(e.failure is not None and not e.test and "compile" in path.lower() for path, e in manifest.events.items())
+    compile_errors = console.compile_errors if compile_failed or not manifest.graph else []
+    for error in compile_errors[:3]:
         problems.append(f"compilation failed: {error}")
     for path, event in manifest.events.items():
         if event.failure is None:
@@ -1398,7 +1424,7 @@ def judge(
             root = manifest.root(path)
             if any(r.task == path and r.outcome == "FAILURE" for r in manifest.results) or (root is not None and root.error):
                 continue
-        elif console.compile_errors and "compile" in path.lower():
+        elif compile_errors and "compile" in path.lower():
             continue
         if event.test and "There were failing tests" in event.failure:
             # Gradle fails a Test task for a failure it cannot put on any test: a class that could not be set up (a TestNG suite that names a

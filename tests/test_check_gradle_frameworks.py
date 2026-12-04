@@ -566,6 +566,59 @@ def test_a_version_probe_that_dies_on_a_jdk_too_new_says_so(monkeypatch, tmp_pat
     with pytest.raises(ValueError) as caught:
         checker.run_check(project(tmp_path, "shop"), timeout=60, profile=JAVA)
     assert "could not read the Gradle version" in str(caught.value) and "built for Java 25" in str(caught.value), str(caught.value)
+
+
+def test_a_test_that_prints_a_compiler_shaped_line_is_not_a_compile_error(monkeypatch, tmp_path):
+    """finding 7: a Spock test of a linter printed `/tmp/x/Broken.groovy: 9: ...` under showStandardStreams. No compile task failed, so no compile problem."""
+    console = "> Task :test\nLintSpec > lints STANDARD_OUT\n    /tmp/x/Broken.groovy: 9: Unexpected input: 'x'\n    e: file:///tmp/x/Broken.kt:3:4 Unresolved reference: y\n\nBUILD SUCCESSFUL in 3s\n"
+    ok = verdict(monkeypatch, tmp_path / "a", lambda repo: record(repo), console=console)
+    assert ok["passed"] is True and ok["problems"] == [], ok
+    failing = {"com.acme.shop.CartTest": [("a()", "FAILURE")]}
+    red = verdict(monkeypatch, tmp_path / "b", lambda repo: record(repo, failing), exit_code=1, console=console)
+    assert red["passed"] is False and not any("compilation failed" in p for p in red["problems"]), red
+
+
+def test_a_compile_error_is_read_when_a_compile_task_failed_in_the_record(monkeypatch, tmp_path):
+    console = "> Task :compileTestJava FAILED\nsrc/test/java/com/acme/BrokenTest.java:8: error: ';' expected\n\nBUILD FAILED in 2s\n"
+    failure = "Execution failed for task ':compileTestJava'. <- Compilation failed; see the compiler error output for details."
+    rows = lambda repo: [init_line(), graph(repo), task_line(":compileTestJava", failure=failure, test=False)]
+    result = verdict(monkeypatch, tmp_path, rows, exit_code=1, console=console)
+    assert result["passed"] is False and any("compilation failed: BrokenTest.java:8" in p for p in result["problems"]), result
+
+
+def test_a_build_that_never_reached_its_graph_still_gets_the_compiler_lines_of_the_console(monkeypatch, tmp_path):
+    console = "e: file:///tmp/x/src/test/kotlin/BrokenTest.kt:10:30 Initializer type mismatch\n\nBUILD FAILED in 2s\n"
+    result = verdict(monkeypatch, tmp_path, lambda repo: [init_line()], exit_code=1, console=console)
+    assert any("compilation failed: BrokenTest.kt:10" in p for p in result["problems"]), result
+
+
+def test_the_jdk_sentence_is_not_said_when_the_table_says_this_gradle_runs_on_that_java():
+    """finding 8: a class file of Java 25 that ASM 9.6 cannot read, or one of Java 21 that an old Groovy cannot, is not Gradle 9.9.1's doing."""
+    launcher = lambda java: f"Launcher JVM:  {java}.0.1 (x)\nDaemon JVM:    /jvm/{java} (no JDK specified, using current Java home)\n"
+    assert gradle_check.jdk_too_new("Unsupported class file major version 69", launcher(25), "9.9.1") is None
+    assert gradle_check.jdk_too_new("Unsupported class file major version 65", launcher(21), "9.9.1") is None
+    assert gradle_check.jdk_too_new("Unsupported class file major version 65", "", "8.10.2") is None
+    assert gradle_check.jdk_too_new("Unsupported class file major version 69", launcher(25), "8.10.2") is not None  # 8.10.2 is not listed for Java 25
+
+
+def test_java_files_in_a_kotlin_test_directory_are_not_noted_as_never_compiled(monkeypatch, tmp_path):
+    """finding 11: `java.srcDir 'src/test/kotlin'` makes Gradle compile and run the Java files there. Only a file of that language is a file nothing compiles."""
+
+    def rows(repo):
+        write(repo / "src/test/kotlin/com/acme/GTest.java", "package com.acme; class GTest {}\n")
+        return record(repo)
+
+    plain = verdict(monkeypatch, tmp_path / "a", rows)
+    assert plain["passed"] is True and not any("never compiles them" in n for n in plain.get("notes", [])), plain.get("notes")
+
+    def with_kotlin(repo):
+        write(repo / "src/test/kotlin/com/acme/KTest.kt", "package com.acme\nclass KTest\n")
+        return record(repo)
+
+    noted = verdict(monkeypatch, tmp_path / "b", with_kotlin)
+    assert any("Kotlin test files (src/test/kotlin)" in n and "never compiles them" in n for n in noted["notes"]), noted["notes"]
+
+
 def keys_of(text: str, marker: str) -> set[str]:
     """The keys of the Groovy map literal of the init script that holds `marker` (top level of the map only: a nested map, call or closure is skipped)."""
     at = text.index(marker)
@@ -739,6 +792,7 @@ EXPECT = {
     "review-j_param_fss-g8": (True, 2, 0, 0, 2),
     "review-j_param_fss-g9": (True, 2, 0, 0, 2),
     "review-j_param_sfs-g9": (True, 3, 0, 0, 2),
+    "review-n_java_in_kotlin_dir-g9": (True, 1, 0, 0, 0),
     "review-ng_dep_flaky_retry-g8": (True, 3, 0, 0, 1),
     "review-ng_dep_flaky_retry-g9": (True, 3, 0, 0, 1),
     "review-ng_dp_throws_plus_flaky-g8": (False, 1, 0, 1, 1),
@@ -751,8 +805,11 @@ EXPECT = {
     "review-ng_skip_with_retry-g9": (False, 1, 0, 1, 0),
     "review-ng_timebomb-g9": (True, 1, 0, 1, 0),
     "review-ng_xml_two_tests_flaky-g9": (False, 5, 1, 0, 0),
+    "review-s_console_path-g9": (True, 1, 0, 0, 0),
     "review-s_stepwise_retry-g9": (True, 3, 0, 0, 1),
     "review-s_unroll_same-g9": (False, 3, 1, 0, 0),
+    "review-x_classfile_asm-g9": (False, 0, 0, 0, 0),
+    "review-x_classfile_tool-g9": (False, 0, 0, 0, 0),
     "review-x_forkevery_flaky-g8": (True, 4, 0, 0, 1),
     "review-x_forkevery_flaky-g9": (True, 4, 0, 0, 1),
     "review-x_forks2_flaky-g8": (True, 4, 0, 0, 1),
@@ -863,6 +920,9 @@ SAYS = {
     "review-ng_skip_with_retry-g8": ["TestNG skipped 1 test (S1Test.s)", "Gradle 8.10.2 hands over no exception for a skip"],
     "review-ng_xml_two_tests_flaky-g9": ["FlakyTest.flaky: first", "the test-retry plugin retried tests here", "!the failures are real"],
     "review-s_unroll_same-g9": ["ASpec.same", "the test-retry plugin retried tests here", "!the failures are real"],
+    "review-x_classfile_asm-g9": ["build failed: task :compileTestJava: Unsupported class file major version 69", "!stopped on a class file", "!is running on", "!Launcher JVM"],
+    "review-x_classfile_tool-g9": ["build failed: task :compileTestJava: Unsupported class file major version 65", "!stopped on a class file", "!is running on", "!Launcher JVM"],
+    "review-n_java_in_kotlin_dir-g9": ["!never compiles them"],
     "review-x_forks2_flaky-g9": ["FlakyTest.flaky()", "!was not closed"],
     "review-x_forks2_flaky-g8": ["FlakyTest.flaky()", "!was not closed"],
     "review-x_forkevery_flaky-g9": ["FlakyTest.flaky()", "!was not closed"],
@@ -1009,7 +1069,7 @@ LIVE = [
     # the review's findings, the runs whose record is the same every time (a failFast or exit race changes the counts, so those are replayed only)
     "review-ng_dp_throws_plus_flaky-g9", "review-ng_dep_flaky_retry-g9", "review-ng_setup_flaky-g9", "review-e_afterall-g9", "review-e_afterall-g8",
     "review-j_param_fss-g9", "review-j_class_sfs-g9", "review-j_class_sfs-g8", "review-ng_timebomb-g9", "review-ng_skip_subclass-g9",
-    "review-ng_retry_analyzer-g9", "review-ng_skip_with_retry-g9", "review-x_forks2_flaky-g9", "review-x_forkevery_flaky-g8",
+    "review-ng_retry_analyzer-g9", "review-ng_skip_with_retry-g9", "review-n_java_in_kotlin_dir-g9", "review-x_forks2_flaky-g9", "review-x_forkevery_flaky-g8",
 ]
 
 
