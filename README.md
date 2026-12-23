@@ -44,9 +44,9 @@ Or from a terminal: `ripple index .`, then `ripple impact price_order`.
 |---|---|---|
 | `callers(symbol)` | Who calls this directly, with the file:line of each call site | yes |
 | `callees(symbol)` | What this calls, plus the calls ripple could not resolve and why | yes |
-| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go; `file.rs::module::name` for Rust), and same-named call sites ripple could not rule out | yes |
+| `impact(symbol, depth=5, limit=100)` | Every transitive caller grouped by file, the tests that reach it listed separately as test ids (pytest node ids; `file_test.go::TestName` for Go; `file.rs::module::name` for Rust; `file.java::Class.method` for Java), and same-named call sites ripple could not rule out | yes |
 | `path(source, target)` | The shortest call chain from one symbol to another | yes |
-| `check(tests=None, lang=None)` | Runs the test command (default `python -m pytest -q`, using the repo's `.venv` or `venv` if present, for a repo with only Python files; `go test -json` in every module for a Go repo, see [Go](#go); `cargo test` in every top-level workspace for a Rust repo, see [Rust](#rust); `mvn test` for a Maven repo, see [Java](#java); a TypeScript-only repo, or `--lang typescript`, has no default; a repo of several languages is refused until `lang` names one, unless the server has a `--lang` or a test command), or just the given test paths (for Python, pytest node ids too; for Go, `file_test.go::TestName[/subtest]`; for Rust, a `.rs` file, a directory or `file.rs::module::test_name`; for Java, the id `impact` lists, a test `.java` file or a directory), and returns pass/fail, the summary line and the first failures, never the full log | no, it runs code |
+| `check(tests=None, lang=None)` | Runs the test command (default `python -m pytest -q`, using the repo's `.venv` or `venv` if present, for a repo with only Python files; `go test -json` in every module for a Go repo, see [Go](#go); `cargo test` in every top-level workspace for a Rust repo, see [Rust](#rust); `mvn test` for a Maven repo, see [Java](#java); a TypeScript or JavaScript repo, or `--lang typescript` or `javascript`, has no default; a repo of several languages is refused until `lang` names one, unless the server has a `--lang` or a test command), or just the given test paths (for Python, pytest node ids too; for Go, `file_test.go::TestName[/subtest]`; for Rust, a `.rs` file, a directory or `file.rs::module::test_name`; for Java, the id `impact` lists, a test `.java` file or a directory), and returns pass/fail, the summary line and the first failures, never the full log | no, it runs code |
 
 A symbol can be a full dotted path (`shop.pricing.price_order`), a suffix (`OrderService.place_order`)
 or a bare name (`price_order`); in TypeScript it is a path and a member (`src/util/math:clamp`, see
@@ -99,7 +99,7 @@ The four graph tools advertise `readOnlyHint: true`, which lets a client run the
 `check` is marked destructive instead, because a test suite can do anything its tests do.
 
 `callers`, `callees`, `impact` and `path` also take `kinds` (`--kinds` on the command line): which edges to follow,
-from `calls`, `renders`, `renderer` and `implements`, comma separated, default `all`. Only a TypeScript repo with JSX has
+from `calls`, `renders`, `renderer` and `implements`, comma separated, default `all`. Only a TypeScript or JavaScript repo with JSX has
 `renders` and `renderer` (see [JSX](#jsx)), only a Go repo has `implements` (see [Go](#go)); in a Python repo every edge is a
 call and nothing is labelled. `implements` is never a call: a Go call through a repo interface may dispatch to the methods
 of the repo types that provably satisfy the interface, so `callers` lists them under `may_be_called_through_interface`,
@@ -194,13 +194,14 @@ file of that directory. More than one match returns the candidates; ripple never
 
 ```
 $ ripple impact clamp --repo bench/fixtures/ts/warehouse-ts --limit 4
-impact of src/util/math:clamp (depth 5): 16 callers
+impact of src/util/math:clamp (depth 5): 20 callers
   src/models/item.ts
     src/models/item:normalise  line 7  (1 hop)
     src/models/item:Item.quantity  line 22  (2 hops)
   ...
-  ... and 12 more callers not listed; raise --limit to see them
+  ... and 16 more callers not listed; raise --limit to see them
 tests that reach it (0):
+more callers exist beyond this depth; raise --depth to see them
 ```
 
 **Resolved:** a name declared or imported (relative imports, `tsconfig` `baseUrl`, `paths` and a relative
@@ -602,7 +603,7 @@ an id both languages define is the ambiguity warning described above.
 
 ### JSX
 
-A component element in a `.tsx` file (`<Child />`) is not a call, so it makes two other kinds of edge, and they
+A component element (`<Child />`, in a `.tsx`, `.jsx` or `.js` file) is not a call, so it makes two other kinds of edge, and they
 answer different questions:
 
 - **`renders`, the creator.** The function whose body writes `<Child />`: who is running when the element is made.
@@ -855,7 +856,7 @@ header names) the package and every repo package it imports there must have a no
 oracle stops at the package error), so `tests/test_go_platform_package.py` holds it.
 
 **Build constraints.** A file's constraint is read as `go/build` reads it, and a committed table proves it: `bench/go_oracle/go_build_table.py`
-writes `go_build_table.json`, the verdict of `go list` (Go 1.27.4) for 70 header forms against 36 file-name forms on twelve
+writes `go_build_table.json`, the verdict of `go list` (Go 1.27.4) for 74 header forms against 36 file-name forms on twelve
 GOOS/GOARCH/tag runs (a byte order mark, no-break space, vertical tab, a second dot in `x_linux.pb.go`, an old-style line of more
 than 100 operators, `//go:build` after the package clause, ...), and `tests/test_go_build_table.py` (no Go needed) holds ripple's
 port of `parseFileHeader`, `shouldBuild`, `constraint.Parse`, `goodOSArchFile` and `matchTag` to every cell. A `//go:build` line decides alone; otherwise every
@@ -998,8 +999,8 @@ Not modelled: what go vet makes of an example's name (an `ExampleFoo` where `Foo
 guessed). An unconstrained test file is assumed to build, as the rest of the package does. The ids live in the graph
 (`Graph.test_ids`, decided where the files are read), so the cache moved with this change.
 
-`bench/fixtures/go/probes` holds 157 small legal Go modules, each with what the Go compiler's type checker says every call
-site calls on linux, windows and darwin (`bench/go_oracle/generate.py`, run by hand with Go installed), plus the cgo ones that
+`bench/fixtures/go/probes` holds 183 small legal Go modules, each with what the Go compiler's type checker says every call
+site calls on linux, windows and darwin (`bench/go_oracle/generate.py`, run by hand with Go installed), plus three cgo ones that
 state their own answer. `tests/test_go_probes.py` needs no Go: an edge ripple makes must be the compiler's callee, declared in
 the file ripple edged to, on every platform that builds the file, and a call it counts external must have no callee inside
 the probe and must not be a function value, each checked at the call's own position (so two calls on one line are each held
@@ -2197,8 +2198,7 @@ names in a script outside ISO-8859-1 in UTF-16 or UTF-32 with no byte-order mark
 `java.compiler` only: a type from any other JDK module (`java.desktop`,
 `java.sql`) or from a library is unknown, so a call that a supertype of that kind could answer stays unresolved. A name that
 an on-demand import supplies has no package in ripple's reading, so it is unknown, whatever the table holds.
-The table is read for a name only through a single-type import, a fully written name, or java.lang. No Java test is
-collected: `impact` lists a test method among the callers.
+The table is read for a name only through a single-type import, a fully written name, or java.lang.
 
 **Checked against the compiler.** `bench/fixtures/java/probes` holds 195 small legal Java programs, each with `javac.json`:
 every invoke instruction javac wrote for it (`bench/java_probes.py`, run by hand with a JDK). Five of them depend on the JDK
@@ -2218,12 +2218,13 @@ judged. `tests/test_java_javac.py` does it for the golden fixture and runs only 
 ## How it works
 
 The core has no parser dependency: the Python front end reads files with the standard library `ast`
-module, and the base install needs only the `mcp` SDK. The TypeScript front end (`ripple/ts_indexer.py`)
-writes the same per-file facts from a tree-sitter parse, so one resolver builds both graphs. The languages
-are listed once, in precedence order, in `ripple/registry.py`: a language is a profile (`ripple/profile.py`)
-and one entry there naming its front end module, which is imported only when a file of that language is read.
-The Java front end (`ripple/java_indexer.py`) declares the types and members, and its own resolver
-(`ripple/java_resolver.py`) decides each call and writes the graph, so only the first step below is shared with it.
+module, and the base install needs only the `mcp` SDK. The TypeScript front end (`ripple/ts_indexer.py`, which
+reads JavaScript too) writes the same per-file facts from a tree-sitter parse, so one resolver builds those graphs
+and Python's. The languages are listed once, in precedence order, in `ripple/registry.py`: a language is a profile
+(`ripple/profile.py`) and one entry there naming its front end module, which is imported only when a file of that
+language is read. Go (`ripple/go_indexer.py`) and Rust (`ripple/rs_indexer.py`) resolve their own calls, and so does
+Java, whose front end (`ripple/java_indexer.py`) declares the types and members and whose resolver
+(`ripple/java_resolver.py`) decides each call and writes the graph. The two steps below describe the shared path.
 
 1. **Collect** (`ripple/indexer.py`): each file is read on its own. For every module, class and
    function it records what names are bound (defs, imports, assignments and what they suggest about
@@ -2755,11 +2756,11 @@ Static analysis of a dynamic language misses things. ripple does not follow:
   `pydantic-core/python/`, so about 8,000 calls into it count as outside the repo). Two files that get the same name
   (`tests/test_x.py` and `src/tests/test_x.py`) share one set of symbol ids, so a name defined in
   both is one symbol; `ripple index` warns when that happens and names the files.
-- directories that hold dependencies or build output: hidden directories, `__pycache__`,
-  `node_modules`, `site-packages`, `venv` and any directory with a `pyvenv.cfg` anywhere, any directory a
-  `build`, `dist` and `env` at the repo root only (a directory a `tsconfig.json` names as `outDir` is skipped for TypeScript and
-  JavaScript, never for Python). `ripple index` lists the skipped directories, except
-  hidden ones and `__pycache__`.
+- directories that hold dependencies or build output: hidden directories, `__pycache__`, `*.egg-info`,
+  `node_modules`, `site-packages`, `venv` and any directory with a `pyvenv.cfg`, anywhere; `build`, `dist` and
+  `env` at the repo root only. A directory that a `tsconfig.json` or `jsconfig.json` names as `outDir` is skipped for
+  TypeScript and JavaScript, never for Python. `ripple index` lists the skipped directories, except hidden ones,
+  `__pycache__` and `*.egg-info`.
 - custom pytest collection settings (`python_files`, `python_functions`, `python_classes`): test node
   ids follow pytest's defaults. ripple sees only the repo's own classes, so a class counts as a
   `unittest.TestCase` subclass when it has a base from outside the repo whose name ends in `TestCase`
@@ -2832,10 +2833,15 @@ In every case ripple reports the call as unresolved with its reason and, for `im
 ## Development
 
 ```sh
-uv venv && uv pip install -e ".[dev,typescript]"
-.venv/bin/python -m pytest -q      # unit tests, plus the ground truth against its runtime trace;
-                                   # the TypeScript tests are skipped, with the reason, without the extra
+uv venv && uv pip install -e ".[dev,typescript,go,rust,java]"
+.venv/bin/python -m pytest -q      # unit tests, plus the ground truth against its runtime trace
 .venv/bin/python -m bench          # the benchmark; --write-baseline after a deliberate change
+.venv/bin/python -m bench.ts_score # the TypeScript benchmark (needs the typescript extra); same flag
 ```
+
+The tests of an optional language skip without its extra, and the live tests skip without their toolchain
+(Go, cargo, a JDK with Maven or Gradle, node), with the reason in the `pytest -rs` output. CI
+(`.github/workflows/ci.yml`) runs the tests and both benchmarks on Python 3.10 and 3.12, and the live Gradle tests in a
+job of their own.
 
 MIT licensed. Copyright (c) 2026 Dylan Fodor.
