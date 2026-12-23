@@ -48,7 +48,9 @@ No linter is configured. CI is `.github/workflows/ci.yml`.
 - `ripple/go_stdlib.py` and `ripple/data/java_jdk.txt` are generated; change the generator under `bench/`.
 - `ripple/data/*.txt` must stay in `[tool.setuptools.package-data]`; an editable install hides a missing
   entry (`tests/test_java_jdk.py` builds a wheel to catch it).
-- `eval` and `bench` fixtures hold `build/` and `dist/` directories on purpose (see `.gitignore`).
+- `tests/fixtures` holds `build/` and `dist/` directories on purpose: they are fixtures, not output to clean.
+  `.gitignore` keeps those names only under `tests/fixtures` and `bench/fixtures`; anywhere else, `eval/fixtures`
+  included, they are ignored.
 - A skipped test is not a passed one: without Go, cargo, a JDK, Maven or Gradle the live tests skip.
   CI requires the live Maven and Gradle runs (`RIPPLE_REQUIRE_LIVE_MAVEN`, `RIPPLE_REQUIRE_LIVE_GRADLE`),
   but some live tests run nowhere in CI (README, "Live tests CI does not run").
